@@ -30,18 +30,20 @@ intake port, so the boundary is enforced on the host instead.
 the README deploy checklist), denies traffic originating from the
 breadbug subnet to the bridge gateway, the host LAN, the tailnet range and
 every other IPv4 Docker subnet, and drops other traffic from that subnet
-destined for the host itself. Established replies, same-subnet traffic to
-the embedding sidecar and DNS to the Docker embedded resolver on the
-gateway are allowed explicitly. The rules are IPv4 only, matching the
-compose bridge; IPv6 subnets reported by Docker IPAM are skipped, and a
-failed apply rolls back every rule added in that run and exits nonzero.
-Outbound internet traffic stays allowed
+destined for the host itself. Established replies, same-subnet traffic and
+DNS to the Docker embedded resolver on the gateway are allowed explicitly,
+plus the optional embed host port on the gateway. The rules are IPv4 only,
+matching the compose bridge; IPv6 subnets reported by Docker IPAM are
+skipped, and a failed apply rolls back every rule added in that run and
+exits nonzero. Outbound internet traffic stays allowed
 for board promotion; the server already refuses embed URLs that resolve
 outside loopback or private space, so report text is not sent there.
 Re-run the unit after adding or removing Docker networks, because the set
-of denied subnets is enumerated when the script runs. If the embedding
-service moves onto the host, set `BREADBUG_EMBED_HOST_PORT` for the
-gateway port it listens on so the script allows exactly that path.
+of denied subnets is enumerated when the script runs. The compose network
+pins subnet `172.24.0.0/16` and gateway `172.24.0.1` and pins
+`host.docker.internal` to that gateway so the embed URL reaches the host
+shim; set `BREADBUG_EMBED_HOST_PORT` to the shim port (7311) so the script
+allows exactly that gateway path.
 
 Out of scope for v1: screenshots, process memory, user accounts.
 

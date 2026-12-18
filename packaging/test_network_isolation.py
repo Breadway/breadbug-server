@@ -285,6 +285,130 @@ class NetworkIsolationScriptTest(unittest.TestCase):
         self.assertIn("rolled back", failed.stderr)
         self.assertEqual(self._rules(), seed)
 
+    def test_embed_exception_allows_only_packaging_gateway_port(self):
+        fixture = {
+            "testnet": {
+                "subnet": "172.24.0.0/16",
+                "gateway": "172.24.0.1",
+                "subnets": ["172.24.0.0/16"],
+            },
+            "docker0": {"subnets": ["172.17.0.0/16"]},
+            "net_v4": {"subnets": ["10.20.0.0/16"]},
+        }
+        env = {"BREADBUG_EMBED_HOST_PORT": "7311"}
+        result = self._run(extra_env=env, fixture=fixture)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("other docker subnets denied: 2", result.stdout)
+        self.assertIn("embed host port exception: 7311", result.stdout)
+
+        embed_rule = (
+            "-s",
+            "172.24.0.0/16",
+            "-d",
+            "172.24.0.1",
+            "-p",
+            "tcp",
+            "--dport",
+            "7311",
+            "-j",
+            "ACCEPT",
+        )
+        rules = self._rules()
+        self.assertEqual(len(rules), 15)
+        rule_set = {(item["chain"], tuple(item["args"])) for item in rules}
+        self.assertIn(("DOCKER-USER", embed_rule), rule_set)
+        self.assertIn(("INPUT", embed_rule), rule_set)
+        for subnet in ("172.17.0.0/16", "10.20.0.0/16"):
+            self.assertIn(
+                (
+                    "DOCKER-USER",
+                    ("-s", "172.24.0.0/16", "-d", subnet, "-j", "DROP"),
+                ),
+                rule_set,
+            )
+        self.assertIn(
+            (
+                "DOCKER-USER",
+                ("-s", "172.24.0.0/16", "-d", "172.24.0.1", "-j", "DROP"),
+            ),
+            rule_set,
+        )
+        self.assertIn(("INPUT", ("-s", "172.24.0.0/16", "-j", "DROP")), rule_set)
+        for item in rules:
+            args = item["args"]
+            if "172.17.0.0/16" in args or "172.17.0.1" in args:
+                self.assertNotIn("ACCEPT", args, item)
+
+        calls = self._calls()
+        self.assertIn(["-I", "DOCKER-USER", "1", *embed_rule], calls)
+        self.assertIn(["-I", "INPUT", "1", *embed_rule], calls)
+
+        logged = len(calls)
+        second = self._run(extra_env=env, fixture=fixture)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(self._rules(), rules)
+        second_calls = self._calls()[logged:]
+        self.assertTrue(second_calls)
+        self.assertTrue(all(call[0] == "-C" for call in second_calls))
+
+    def test_failed_embed_exception_apply_rolls_back_all_added_rules(self):
+        fixture = {
+            "testnet": {
+                "subnet": "172.24.0.0/16",
+                "gateway": "172.24.0.1",
+                "subnets": ["172.24.0.0/16"],
+            },
+            "docker0": {"subnets": ["172.17.0.0/16"]},
+            "net_v4": {"subnets": ["10.20.0.0/16"]},
+        }
+        seed = [
+            {
+                "chain": "DOCKER-USER",
+                "args": ["-s", "172.24.0.0/16", "-d", "192.168.1.0/24", "-j", "DROP"],
+            }
+        ]
+        self.state.write_text(json.dumps(seed))
+        embed_rule = (
+            "-s",
+            "172.24.0.0/16",
+            "-d",
+            "172.24.0.1",
+            "-p",
+            "tcp",
+            "--dport",
+            "7311",
+            "-j",
+            "ACCEPT",
+        )
+        failed = self._run(
+            extra_env={
+                "BREADBUG_EMBED_HOST_PORT": "7311",
+                "IPTABLES_FAIL_MATCH": "INPUT 1 " + " ".join(embed_rule),
+            },
+            fixture=fixture,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("failed to add INPUT rule", failed.stderr)
+        self.assertIn("rolled back", failed.stderr)
+        self.assertNotIn("isolated;", failed.stdout)
+        self.assertEqual(self._rules(), seed)
+
+        calls = self._calls()
+        fail_marker = "INPUT 1 " + " ".join(embed_rule)
+        inserted = [
+            call
+            for call in calls
+            if call[0] == "-I" and fail_marker not in " ".join(call)
+        ]
+        deleted = [call for call in calls if call[0] == "-D"]
+        self.assertTrue(inserted)
+        self.assertEqual(len(deleted), len(inserted))
+        deleted_keys = {tuple(call) for call in deleted}
+        for call in inserted:
+            self.assertIn(("-D", call[1], *call[3:]), deleted_keys)
+        self.assertIn(["-I", "DOCKER-USER", "1", *embed_rule], calls)
+        self.assertIn(["-D", "DOCKER-USER", *embed_rule], calls)
+
     def test_failed_apply_rolls_back_added_rules_and_exits_nonzero(self):
         seed = [
             {

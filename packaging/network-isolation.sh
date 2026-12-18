@@ -6,11 +6,12 @@
 # compromised intake can reach every other host service. This script adds
 # scoped rules for traffic originating from the breadbug subnet only:
 #
-# - DOCKER-USER: established replies and same-subnet traffic (the embedding
-#   sidecar) pass; traffic to other Docker subnets, the host LAN, the
-#   tailnet range and the bridge gateway is dropped. Port publishing rewrites
-#   the destination before forwarding, so the drop matches on the other
-#   subnets the rewritten packet is headed for, not only on the gateway.
+# - DOCKER-USER: established replies and same-subnet traffic pass; traffic to
+#   other Docker subnets, the host LAN, the tailnet range and the bridge
+#   gateway is dropped, except the optional embed host port on the gateway.
+#   Port publishing rewrites the destination before forwarding, so the drop
+#   matches on the other subnets the rewritten packet is headed for, not
+#   only on the gateway.
 # - INPUT: traffic from the subnet destined for the host itself is dropped,
 #   except established replies and DNS to the Docker embedded resolver on
 #   the gateway, without which service discovery inside the container stops.
