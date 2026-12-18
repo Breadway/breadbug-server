@@ -45,6 +45,79 @@ fn similar_text_scores_higher_than_unrelated_text() {
 }
 
 #[test]
+fn minimal_pair_twin_vetoes_swapped_component_words() {
+    for (a, b) in [
+        (
+            "video playback stutters in jellyfin",
+            "audio playback stutters in jellyfin",
+        ),
+        (
+            "bar shows the wrong battery percentage",
+            "bar shows the wrong clock time",
+        ),
+        (
+            "wifi disconnects after waking from sleep",
+            "bluetooth disconnects after waking from sleep",
+        ),
+        (
+            "notes are lost after closing the window",
+            "settings are lost after closing the window",
+        ),
+        (
+            "search is slow indexing documents",
+            "search is slow when typing in the box",
+        ),
+        (
+            "lock screen rejects the correct password",
+            "login rejects the correct password for the git server",
+        ),
+    ] {
+        assert!(
+            is_minimal_pair_twin(&tokens(a), &tokens(b)),
+            "expected twin veto: {a} / {b}"
+        );
+    }
+}
+
+#[test]
+fn minimal_pair_twin_spares_paraphrases_and_subsets() {
+    for (a, b) in [
+        // Same problem, reworded: the common subsequence collapses.
+        (
+            "clipboard hangs when I paste a large image",
+            "pasting a big image from the clipboard freezes everything for a while",
+        ),
+        (
+            "battery drains fast while asleep",
+            "high power use while suspended",
+        ),
+        (
+            "changing the palette makes the wallpaper disappear",
+            "wallpaper is lost on palette switch",
+        ),
+        // Identical, subset and disjoint texts carry no clash on one side.
+        (
+            "video playback stutters in jellyfin",
+            "video playback stutters in jellyfin",
+        ),
+        ("playback stutters", "video playback stutters in jellyfin"),
+        (
+            "clipboard hangs when pasting",
+            "lock screen rejects password",
+        ),
+    ] {
+        assert!(
+            !is_minimal_pair_twin(&tokens(a), &tokens(b)),
+            "expected no veto: {a} / {b}"
+        );
+    }
+    assert!(!is_minimal_pair_twin(
+        &[],
+        &tokens("video playback stutters")
+    ));
+}
+
+#[test]
 fn centroid_and_byte_roundtrip() {
     let a = vec![1.0, 0.0];
     let b = vec![0.0, 1.0];

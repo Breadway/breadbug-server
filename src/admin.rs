@@ -442,10 +442,16 @@ async fn detail(
     .and_then(Result::ok)
     .unwrap_or(0);
     if let Some(target) = c.merged_into {
+        let csrf = csrf_field(&session);
         return html(
             StatusCode::OK,
             "merged",
-            &format!("<p>This cluster was merged into <a href=\"/admin/clusters/{target}\">#{target}</a>.</p>"),
+            &format!(
+                "<p>This cluster was merged into <a href=\"/admin/clusters/{target}\">#{target}</a>.</p>\
+                 <form class=\"inline\" method=\"post\" action=\"/admin/clusters/{}/unmerge\">{csrf}\
+                 <button>Undo merge</button></form>",
+                c.id
+            ),
         );
     }
     let sc = score_of(&s, &c);
@@ -545,14 +551,26 @@ async fn detail(
     );
     let _ = write!(b, "<h2>Latest reports</h2>");
     for sm in &samples {
+        // Splitting one report out is the recovery path for a false fuzzy
+        // merge: the report keeps its row and payload, only its cluster
+        // membership changes. Fingerprint clusters are never split here.
+        let split = if c.fingerprint.is_none() {
+            format!(
+                "<form class=\"inline\" method=\"post\" action=\"/admin/clusters/{}/reports/{}/split\">{csrf}<button>Split into new cluster</button></form>",
+                c.id, sm.id
+            )
+        } else {
+            String::new()
+        };
         let _ = write!(
             b,
-            "<fieldset><legend>{} &middot; {} &middot; v{} &middot; <code>{}</code></legend>{}</fieldset>",
+            "<fieldset><legend>{} &middot; {} &middot; v{} &middot; <code>{}</code></legend>{}{}</fieldset>",
             esc(&fmt_utc(sm.received_at)),
             esc(&c.app),
             esc(sm.app_version.as_deref().unwrap_or("?")),
             esc(&sm.receipt[..8.min(sm.receipt.len())]),
-            sample_html(&sm.raw)
+            sample_html(&sm.raw),
+            split
         );
     }
     html(StatusCode::OK, &c.title, &b)
@@ -689,6 +707,64 @@ async fn merge(
             "Cannot merge (unknown, same cluster, or different app).",
         ),
         _ => notice(StatusCode::INTERNAL_SERVER_ERROR, "Could not merge."),
+    }
+}
+
+async fn split_report(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((_cluster_id, report_id)): Path<(i64, i64)>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let session = match authenticate(&s, &headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&session, f.csrf.as_deref().unwrap_or("")) {
+        return notice(StatusCode::FORBIDDEN, "Bad CSRF token.");
+    }
+    let state = s.clone();
+    match tokio::task::spawn_blocking(move || {
+        state.db.split_reports(&[report_id], state.fuzzy().embedder)
+    })
+    .await
+    {
+        Ok(Ok(Some(new_id))) => Redirect::to(&format!("/admin/clusters/{new_id}")).into_response(),
+        Ok(Ok(None)) => notice(
+            StatusCode::BAD_REQUEST,
+            "Cannot split (unknown report, fingerprint cluster, or the cluster would be emptied).",
+        ),
+        _ => notice(StatusCode::INTERNAL_SERVER_ERROR, "Could not split."),
+    }
+}
+
+async fn unmerge(
+    State(s): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(f): Form<CsrfOnly>,
+) -> Response {
+    let session = match authenticate(&s, &headers) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !csrf_ok(&session, f.csrf.as_deref().unwrap_or("")) {
+        return notice(StatusCode::FORBIDDEN, "Bad CSRF token.");
+    }
+    let state = s.clone();
+    match tokio::task::spawn_blocking(move || {
+        state
+            .db
+            .unmerge_cluster(id, state.fuzzy().embedder)
+    })
+    .await
+    {
+        Ok(Ok(true)) => back_to(id),
+        Ok(Ok(false)) => notice(
+            StatusCode::BAD_REQUEST,
+            "Cannot undo this merge (no reports from it survive here, or a later merge built on it).",
+        ),
+        _ => notice(StatusCode::INTERNAL_SERVER_ERROR, "Could not undo merge."),
     }
 }
 
@@ -930,6 +1006,11 @@ pub fn admin_router(state: Arc<AppState>) -> Router {
         .route("/admin/clusters/{id}/status", post(set_status))
         .route("/admin/clusters/{id}/fixed", post(mark_fixed))
         .route("/admin/clusters/{id}/merge", post(merge))
+        .route("/admin/clusters/{id}/unmerge", post(unmerge))
+        .route(
+            "/admin/clusters/{id}/reports/{report_id}/split",
+            post(split_report),
+        )
         .route("/admin/clusters/{id}/promote", post(promote))
         .route(
             "/admin/clusters/{id}/release-target",

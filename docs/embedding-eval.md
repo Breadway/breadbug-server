@@ -35,8 +35,9 @@ set with `BREADBUG_FUZZY_THRESHOLD`.
 | 0.55 | 1.00 | 0.53 | 8 of 9 |
 
 0.50 is the default because a wrong merge hides a bug while a missed merge
-costs one triage click. Precision matters more: clusters cannot be split
-today (only merged), so a false merge is not undoable.
+costs one triage click. Precision matters more than recall here, even though
+a false merge can now be undone (see the split and unmerge actions below):
+the second problem stays hidden until someone notices it.
 
 ## What this does and does not do
 
@@ -56,11 +57,33 @@ today (only merged), so a false merge is not undoable.
   reports form 16 clusters for 10 problems: some duplicate pairs score below
   the threshold and only merge by hand.
 - Small sentence models are weak on fine distinctions. These different
-  problems score 0.52 to 0.91 with MiniLM and would merge at 0.50:
-  "video playback stutters in jellyfin" / "audio playback stutters in
+  problems score 0.52 to 0.91 with MiniLM and would merge at 0.50 on cosine
+  alone: "video playback stutters in jellyfin" / "audio playback stutters in
   jellyfin"; "wifi disconnects after waking" / "bluetooth disconnects after
-  waking". A cross-encoder reranker on the candidate pair is the next step if
-  that becomes a real triage problem.
+  waking". A cross-encoder reranker does not fix this (it scores the
+  video/audio pair higher than most true paraphrases).
+- A lexical discriminator runs after the cosine check and vetoes a candidate
+  when the incoming report is a minimal-pair twin of one of its members:
+  the token sequences share a template (token Jaccard at least 0.30 and at
+  least half of the longer sequence is a common subsequence) yet each side
+  carries tokens the other lacks, which is the shape of the same sentence
+  with the component word swapped. The comparison uses the user's words and
+  marker messages only, not the shared logs and symbols. It stands down
+  when both reports carry the identical title, since manual and feature
+  reports filed under one title are one problem and the shared title would
+  otherwise inflate the template similarity of paraphrases. On the labelled
+  fixtures it blocks 10 of 10 hard negatives and 0 of 84 same-problem pairs;
+  with the hashing embedder the v2 hard-negative false merges go from 10 to
+  0 at the default threshold with recall unchanged (see
+  `tests/fuzzy.rs`). A true paraphrase that differs by one swapped word can
+  still be refused; that missed merge costs one triage click.
+- A false merge that still happens can be undone in the admin UI. Splitting
+  moves one report out of a fuzzy cluster into a new cluster; undoing a
+  merge restores the reports and follows a direct manual merge folded into
+  the survivor. Both keep the report rows and payloads untouched and
+  rebuild counts, installs, titles and centroids from the reports on each
+  side. Undo is refused once a later merge has built on the merge, because
+  the provenance is then ambiguous; splitting remains available there.
 
 ## Running the evaluation
 
@@ -74,7 +97,10 @@ BREADBUG_EVAL_THRESHOLD=0.50 \
   cargo test --test fuzzy_embedding_eval -- --ignored --nocapture
 ```
 
-The test fails below 0.90 precision or 0.55 recall on either set.
+The test reports cosine-only and twin-vetoed precision and recall, counts
+hard-negative false merges before and after the veto, and fails below 0.90
+vetoed precision or 0.55 vetoed recall on either set, or if any hard
+negative still merges after the veto.
 
 For a production-like check, point `BREADBUG_EVAL_EMBED_URL` at the Hestia Arc
 shim (`http://host.docker.internal:7311/embed`) from a container with
