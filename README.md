@@ -80,9 +80,9 @@ Checklist (nothing here is done by CI):
    (`printf '%s' "$TOKEN" | sha256sum`) and `BREADBUG_PUBLIC_BIND` set to the
    host Tailscale address (so the LAN cannot bypass the edge), optionally
    the breadboard URL and a token file.
-3. `docker compose -f packaging/docker-compose.yml up -d --build`. This also
-   starts the `breadbug-embed` sentence-embedding sidecar (CPU, no published
-   port, model cached in a named volume). Check
+3. `docker compose -f packaging/docker-compose.yml up -d --build`. Embeddings
+   come from the Arc A380 through the host-side TEI `/embed` shim on
+   `host.docker.internal:7311`; there is no local embedding sidecar. Check
    `curl -s http://127.0.0.1:8120/healthz` on Hestia and the public hostname.
 4. Install the network isolation rules before trusting the deploy. A bridge
    network alone still lets the container reach every host-published
@@ -90,7 +90,11 @@ Checklist (nothing here is done by CI):
    `/usr/local/sbin/breadbug-network-isolation.sh` and
    `packaging/breadbug-network-isolation.service` to
    `/etc/systemd/system/`, then `systemctl daemon-reload` and
-   `systemctl enable --now breadbug-network-isolation.service`. Verify from
+   `systemctl enable --now breadbug-network-isolation.service`. Because
+   embeddings now reach the host shim through the gateway, set
+   `BREADBUG_EMBED_HOST_PORT` to the shim port from step 3 in a unit
+   drop-in (`systemctl edit breadbug-network-isolation.service`) before
+   enabling, so the rules allow that one gateway path and no other. Verify from
    inside the container namespace that a host-published port on the gateway
    is now refused, for example with
    `docker run --rm --network container:breadbug-server alpine:3.20 wget -qO- -T 3 http://<gateway>:<host-published-port>/`
