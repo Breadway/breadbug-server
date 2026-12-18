@@ -427,6 +427,103 @@ async fn status_fixed_merge_and_filters() {
 }
 
 #[tokio::test]
+async fn admin_split_and_unmerge_recover_from_false_merges() {
+    let h = harness(true);
+    let video = public_post(
+        &h,
+        &"1".repeat(32),
+        &behavior("video playback stutters in jellyfin"),
+    )
+    .await
+    .1["receipt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let again = public_post(
+        &h,
+        &"2".repeat(32),
+        &behavior("playback stutters constantly in jellyfin video"),
+    )
+    .await
+    .1["receipt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let audio = public_post(
+        &h,
+        &"3".repeat(32),
+        &behavior("audio playback stutters in jellyfin"),
+    )
+    .await
+    .1["receipt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a = h.st.db.cluster_of(&video).unwrap().unwrap();
+    assert_eq!(h.st.db.cluster_of(&again).unwrap(), Some(a));
+    let b = h.st.db.cluster_of(&audio).unwrap().unwrap();
+    assert_ne!(a, b);
+
+    // Split the second video-worded report out of cluster a.
+    let detail = admin(&h, get(&format!("/admin/clusters/{a}"))).await;
+    assert!(detail.body.contains("/split"), "{}", detail.body);
+    let again_id = h.st.db.report_id_for_test(&again).unwrap().unwrap();
+    let split = admin(
+        &h,
+        post_form(
+            &format!("/admin/clusters/{a}/reports/{again_id}/split"),
+            "",
+            &bearer(),
+        ),
+    )
+    .await;
+    assert_eq!(split.status, StatusCode::SEE_OTHER);
+    let loc = split
+        .headers
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let new_id: i64 = loc.rsplit('/').next().unwrap().parse().unwrap();
+    assert_eq!(h.st.db.cluster_of(&again).unwrap(), Some(new_id));
+    assert_eq!(h.st.db.cluster(new_id).unwrap().unwrap().count, 1);
+    assert_eq!(h.st.db.cluster(a).unwrap().unwrap().count, 1);
+    // History preserved: the same receipt still resolves to the same payload.
+    assert!(h
+        .st
+        .db
+        .raw_of(&again)
+        .unwrap()
+        .unwrap()
+        .contains("constantly"));
+
+    // Merge it back by hand, then undo that merge from the alias page.
+    let merged = admin(
+        &h,
+        post_form(
+            &format!("/admin/clusters/{new_id}/merge"),
+            &format!("into={a}"),
+            &bearer(),
+        ),
+    )
+    .await;
+    assert_eq!(merged.status, StatusCode::SEE_OTHER);
+    assert_eq!(h.st.db.cluster_of(&again).unwrap(), Some(a));
+    let alias = admin(&h, get(&format!("/admin/clusters/{new_id}"))).await;
+    assert!(alias.body.contains("Undo merge"), "{}", alias.body);
+    let undone = admin(
+        &h,
+        post_form(&format!("/admin/clusters/{new_id}/unmerge"), "", &bearer()),
+    )
+    .await;
+    assert_eq!(undone.status, StatusCode::SEE_OTHER);
+    let restored = h.st.db.cluster(new_id).unwrap().unwrap();
+    assert_eq!(restored.merged_into, None);
+    assert_eq!(restored.count, 1);
+    assert_eq!(h.st.db.cluster_of(&again).unwrap(), Some(new_id));
+}
+
+#[tokio::test]
 async fn merged_clusters_keep_collecting_into_their_target() {
     let h = harness(true);
     public_post(

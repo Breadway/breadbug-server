@@ -315,6 +315,78 @@ fn deleting_reports_neutralises_a_merged_away_cluster() {
 }
 
 #[test]
+fn splitting_a_report_out_of_a_falsely_merged_cluster_preserves_it() {
+    let db = Db::open_memory().unwrap();
+    let video = "video playback stutters in jellyfin";
+    let audio = "audio playback stutters in jellyfin";
+    // One cluster holding two different problems, as a false fuzzy merge
+    // leaves it.
+    let cid = fuzzy_cluster(
+        &db,
+        &[
+            ("rV", "installV", video, 100),
+            ("rA", "installA", audio, 200),
+        ],
+    );
+    let audio_id = db.report_id_for_test("rA").unwrap().unwrap();
+
+    let new_id = db
+        .split_reports(&[audio_id], &HashEmbedder)
+        .unwrap()
+        .expect("split succeeds");
+
+    assert_eq!(db.cluster(new_id).unwrap().unwrap().count, 1);
+    assert_eq!(db.cluster(cid).unwrap().unwrap().count, 1);
+    assert_eq!(db.cluster(cid).unwrap().unwrap().title, video);
+    assert_eq!(db.cluster(new_id).unwrap().unwrap().title, audio);
+    assert_eq!(db.cluster_of("rV").unwrap(), Some(cid));
+    assert_eq!(db.cluster_of("rA").unwrap(), Some(new_id));
+    // The report row and its payload survive the move byte for byte.
+    assert_eq!(db.raw_of("rA").unwrap().unwrap(), report_json(audio));
+    assert_eq!(
+        db.cluster_installs_for_test(new_id).unwrap(),
+        vec!["installA".to_string()]
+    );
+    assert_eq!(db.embedding_for_test(new_id).unwrap().unwrap().1, 1);
+    assert_eq!(db.embedding_for_test(cid).unwrap().unwrap().1, 1);
+
+    // Splitting the last remaining report out would empty the source.
+    let video_id = db.report_id_for_test("rV").unwrap().unwrap();
+    assert_eq!(db.split_reports(&[video_id], &HashEmbedder).unwrap(), None);
+}
+
+#[test]
+fn unmerge_undoes_a_direct_merge_and_preserves_reports() {
+    let db = Db::open_memory().unwrap();
+    let note_a = "clipboard hangs when I paste a large image";
+    let note_b = "scratchpad notes vanish after closing the window";
+    let a = fuzzy_cluster(&db, &[("rA", "installA", note_a, 100)]);
+    let b = fuzzy_cluster(&db, &[("rB", "installB", note_b, 200)]);
+    assert!(db.merge_clusters(a, b).unwrap());
+    assert_eq!(db.cluster(b).unwrap().unwrap().count, 2);
+    assert_eq!(db.cluster(a).unwrap().unwrap().merged_into, Some(b));
+
+    assert!(db.unmerge_cluster(a, &HashEmbedder).unwrap());
+
+    let restored = db.cluster(a).unwrap().unwrap();
+    assert_eq!(restored.merged_into, None);
+    assert_eq!(restored.title, note_a);
+    assert_eq!((restored.count, restored.installs), (1, 1));
+    let live = db.cluster(b).unwrap().unwrap();
+    assert_eq!(live.title, note_b);
+    assert_eq!((live.count, live.installs), (1, 1));
+    assert_eq!(db.cluster_of("rA").unwrap(), Some(a));
+    assert_eq!(db.cluster_of("rB").unwrap(), Some(b));
+    assert_eq!(db.raw_of("rA").unwrap().unwrap(), report_json(note_a));
+    assert_eq!(
+        db.cluster_installs_for_test(a).unwrap(),
+        vec!["installA".to_string()]
+    );
+    // Nothing left to undo.
+    assert!(!db.unmerge_cluster(a, &HashEmbedder).unwrap());
+}
+
+#[test]
 fn purging_reports_neutralises_a_merged_away_cluster() {
     let db = Db::open_memory().unwrap();
     let note_a = "clipboard hangs when I paste a large image";

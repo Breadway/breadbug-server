@@ -9,7 +9,7 @@ use breadbug_server::cluster::{reembed_all, reembed_cluster, reembed_stale};
 use breadbug_server::config::Config;
 use breadbug_server::crypto::sha256_hex;
 use breadbug_server::db::Db;
-use breadbug_server::embed::{cosine, Embedder, HashEmbedder};
+use breadbug_server::embed::{cosine, is_minimal_pair_twin, tokens, Embedder, HashEmbedder};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -45,6 +45,83 @@ fn quality_on_the_labeled_set_meets_the_bar() {
     eprintln!("threshold {threshold}: precision {precision:.2}, recall {recall:.2} (tp {tp}, fp {fp}, fn {fn_})");
     assert!(precision >= 0.95, "precision {precision}");
     assert!(recall >= 0.65, "recall {recall}");
+}
+
+const EVAL_V2: &str = include_str!("fixtures/fuzzy_eval_v2.json");
+
+/// Before/after evidence for the lexical twin discriminator on both labelled
+/// fixtures, with the built-in hashing embedder CI can run: cosine-only
+/// false merges (including every hard-negative pair at or above the
+/// threshold) against cosine-plus-veto, and the recall cost on same-problem
+/// pairs. The veto must remove the hard negatives without costing recall.
+#[test]
+fn twin_discriminator_cuts_hard_negative_false_merges_without_costing_recall() {
+    let threshold = Config::default().fuzzy_threshold;
+    let e = HashEmbedder;
+    for (name, raw) in [("v1", EVAL), ("v2", EVAL_V2)] {
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let mut items = Vec::new();
+        for (gi, g) in v["groups"].as_array().unwrap().iter().enumerate() {
+            for t in g["texts"].as_array().unwrap() {
+                let text = t.as_str().unwrap();
+                items.push((gi, tokens(text), e.embed(text).unwrap()));
+            }
+        }
+        let (mut tp, mut fp, mut fn_, mut v_tp, mut v_fp, mut v_fn) =
+            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                let same = items[i].0 == items[j].0;
+                let raw_hit = cosine(&items[i].2, &items[j].2) >= threshold;
+                let hit = raw_hit && !is_minimal_pair_twin(&items[i].1, &items[j].1);
+                match (same, raw_hit) {
+                    (true, true) => tp += 1,
+                    (false, true) => fp += 1,
+                    (true, false) => fn_ += 1,
+                    _ => {}
+                }
+                match (same, hit) {
+                    (true, true) => v_tp += 1,
+                    (false, true) => v_fp += 1,
+                    (true, false) => v_fn += 1,
+                    _ => {}
+                }
+            }
+        }
+        let (mut hard_raw, mut hard_vetoed) = (0u32, 0u32);
+        if let Some(pairs) = v["hard_negatives"].as_array() {
+            for pair in pairs {
+                let a = pair[0].as_str().unwrap();
+                let b = pair[1].as_str().unwrap();
+                if cosine(&e.embed(a).unwrap(), &e.embed(b).unwrap()) >= threshold {
+                    hard_raw += 1;
+                    if !is_minimal_pair_twin(&tokens(a), &tokens(b)) {
+                        hard_vetoed += 1;
+                    }
+                }
+            }
+        }
+        let precision = |tp: u32, fp: u32| f64::from(tp) / f64::from(tp + fp).max(1.0);
+        let recall = |tp: u32, fn_: u32| f64::from(tp) / f64::from(tp + fn_).max(1.0);
+        eprintln!(
+            "{name} before: precision {:.2} recall {:.2} (fp {fp}, hard-negative false merges {hard_raw})",
+            precision(tp, fp),
+            recall(tp, fn_),
+        );
+        eprintln!(
+            "{name} after:  precision {:.2} recall {:.2} (fp {v_fp}, hard-negative false merges {hard_vetoed})",
+            precision(v_tp, v_fp),
+            recall(v_tp, v_fn),
+        );
+        assert_eq!(hard_vetoed, 0, "{name}: hard negatives still merge");
+        assert!(
+            recall(v_tp, v_fn) >= recall(tp, fn_),
+            "{name}: recall fell from {:.2} to {:.2}",
+            recall(tp, fn_),
+            recall(v_tp, v_fn)
+        );
+        assert!(precision(v_tp, v_fp) >= precision(tp, fp), "{name}");
+    }
 }
 
 fn state(edit: impl FnOnce(&mut Config)) -> (Arc<AppState>, tempfile::TempDir) {
@@ -161,6 +238,42 @@ async fn threshold_is_configurable() {
     )
     .await;
     assert_ne!(st.db.cluster_of(&a).unwrap(), st.db.cluster_of(&b).unwrap());
+}
+
+#[tokio::test]
+async fn minimal_pair_different_problems_do_not_join_but_a_paraphrase_does() {
+    let (st, _d) = state(|_| {});
+    let video = send(
+        &st,
+        1,
+        "jelly",
+        "behavior",
+        "video playback stutters in jellyfin",
+    )
+    .await;
+    let audio = send(
+        &st,
+        2,
+        "jelly",
+        "behavior",
+        "audio playback stutters in jellyfin",
+    )
+    .await;
+    let paraphrase = send(
+        &st,
+        3,
+        "jelly",
+        "behavior",
+        "playback stutters constantly in jellyfin video",
+    )
+    .await;
+    let c = |r: &str| st.db.cluster_of(r).unwrap().unwrap();
+    assert_ne!(
+        c(&video),
+        c(&audio),
+        "swapped component word must not merge"
+    );
+    assert_eq!(c(&paraphrase), c(&video), "same problem still joins");
 }
 
 #[tokio::test]

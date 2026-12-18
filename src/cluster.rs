@@ -7,7 +7,10 @@
 use anyhow::Result;
 
 use crate::db::{Contribution, Db};
-use crate::embed::{centroid, cosine, report_text, title_for, tokens, Embedder};
+use crate::embed::{
+    centroid, cosine, discriminator_tokens, is_minimal_pair_twin, report_text, same_title,
+    title_for, tokens, Embedder,
+};
 use crate::fingerprint::fingerprint;
 use crate::schema::Report;
 
@@ -83,27 +86,54 @@ fn assign_fuzzy(
     }
     let v = f.embedder.embed(&text)?;
     let model = f.embedder.model();
-    let best = db
+    let incoming = discriminator_tokens(report);
+    let mut candidates: Vec<(f32, i64, Vec<f32>, u64)> = db
         .fuzzy_candidates(&report.app.id, kind_of(report), model)?
         .into_iter()
         .map(|(id, cen, n)| (cosine(&v, &cen), id, cen, n))
-        .max_by(|a, b| a.0.total_cmp(&b.0));
-    match best {
-        Some((score, id, cen, n)) if score >= f.threshold => {
-            let id = db.assign_to(id, c)?;
-            // Fold this report into the running centroid.
-            let scaled: Vec<f32> = cen.iter().map(|x| x * n as f32).collect();
-            if let Some(new) = centroid(&[scaled, v]).filter(|_| n > 0) {
-                db.set_embedding(id, &new, n + 1, model)?;
-            }
-            Ok(Some(id))
+        .filter(|(score, ..)| *score >= f.threshold)
+        .collect();
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_score, id, cen, n) in candidates {
+        // Cosine alone merges minimal pairs ("video" against "audio") that
+        // differ only in the component word. The lexical twin check vetoes
+        // those candidates; the next-best cluster, or a new one, wins.
+        if twin_of_member(db, id, report, &incoming)? {
+            continue;
         }
-        _ => {
-            let id = db.new_cluster(&report.app.id, kind_of(report), &title_for(report), c)?;
-            db.set_embedding(id, &v, 1, model)?;
-            Ok(Some(id))
+        let id = db.assign_to(id, c)?;
+        // Fold this report into the running centroid.
+        let scaled: Vec<f32> = cen.iter().map(|x| x * n as f32).collect();
+        if let Some(new) = centroid(&[scaled, v.clone()]).filter(|_| n > 0) {
+            db.set_embedding(id, &new, n + 1, model)?;
+        }
+        return Ok(Some(id));
+    }
+    let id = db.new_cluster(&report.app.id, kind_of(report), &title_for(report), c)?;
+    db.set_embedding(id, &v, 1, model)?;
+    Ok(Some(id))
+}
+
+/// Whether `incoming` is a minimal-pair twin of any member report of cluster
+/// `id`, comparing the discriminator token sequences of the stored reports.
+/// A member filed under the identical title stands the veto down for that
+/// pair (see [`same_title`]).
+fn twin_of_member(db: &Db, id: i64, report: &Report, incoming: &[String]) -> Result<bool> {
+    if incoming.len() < 3 {
+        return Ok(false);
+    }
+    for raw in db.cluster_report_raws(id)? {
+        let Ok(member) = serde_json::from_str::<Report>(&raw) else {
+            continue;
+        };
+        if same_title(report, &member) {
+            continue;
+        }
+        if is_minimal_pair_twin(incoming, &discriminator_tokens(&member)) {
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
 /// What one stored report contributes to its fuzzy cluster's centroid, or

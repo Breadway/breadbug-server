@@ -381,6 +381,12 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE(token_hash, event, text)
     );
     CREATE INDEX notices_token ON notices(token_hash);",
+    // 13: provenance for manual merges and splits, so a merge can be undone
+    // and a split report still names the cluster it came from. Set when a
+    // report or follow moves clusters through merge_clusters, split_reports
+    // or unmerge_cluster; NULL for reports that arrived directly.
+    "ALTER TABLE reports ADD COLUMN prev_cluster_id INTEGER;
+    ALTER TABLE follows ADD COLUMN prev_cluster_id INTEGER;",
 ];
 
 impl Db {
@@ -1375,8 +1381,10 @@ AND status IN ('promoted', 'regressed', 'investigating', 'new', 'fixed', 'dismis
              SELECT ?2, install_hash FROM cluster_installs WHERE cluster_id = ?1",
             params![from, into],
         )?;
+        // Provenance first: unmerge_cluster moves exactly the reports (and
+        // follows) still carrying prev_cluster_id = from back to from.
         tx.execute(
-            "UPDATE reports SET cluster_id = ?2 WHERE cluster_id = ?1",
+            "UPDATE reports SET prev_cluster_id = ?1, cluster_id = ?2 WHERE cluster_id = ?1",
             params![from, into],
         )?;
         // Follows move with the reports. An install following both clusters
@@ -1384,7 +1392,7 @@ AND status IN ('promoted', 'regressed', 'investigating', 'new', 'fixed', 'dismis
         // unsubscribes the folded follow instead of the source token being
         // silently invalidated.
         tx.execute(
-            "UPDATE follows SET cluster_id = ?2 WHERE cluster_id = ?1",
+            "UPDATE follows SET prev_cluster_id = ?1, cluster_id = ?2 WHERE cluster_id = ?1",
             params![from, into],
         )?;
         // Pending notices move with their follows. A follow that already has
@@ -1406,6 +1414,227 @@ AND status IN ('promoted', 'regressed', 'investigating', 'new', 'fixed', 'dismis
             "UPDATE clusters SET merged_into = ?2 WHERE merged_into = ?1",
             params![from, into],
         )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Rebuild a cluster's cached counters (count, seen window, version and
+    /// OS-build tallies, install set) from the reports currently in it. Used
+    /// after reports move between clusters in bulk (split, unmerge), where
+    /// the incremental attach/detach bookkeeping has no single report to
+    /// run against. An emptied cluster keeps its seen window and loses its
+    /// tallies, matching what deletions leave behind.
+    fn rebuild_stats(conn: &Connection, id: i64) -> Result<()> {
+        let mut versions: std::collections::BTreeMap<String, u64> = Default::default();
+        let mut os_builds: std::collections::BTreeMap<String, u64> = Default::default();
+        let mut count: i64 = 0;
+        let mut first: Option<i64> = None;
+        let mut last: Option<i64> = None;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT received_at, app_version, raw FROM reports
+                 WHERE cluster_id = ?1 AND quarantined = 0 ORDER BY received_at, id",
+            )?;
+            let rows = stmt.query_map(params![id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (at, version, raw) = row?;
+                count += 1;
+                first = Some(first.map_or(at, |x| x.min(at)));
+                last = Some(last.map_or(at, |x| x.max(at)));
+                if let Some(v) = version {
+                    *versions.entry(v.chars().take(64).collect()).or_default() += 1;
+                }
+                let os = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["system"]["os_build"].as_str().map(String::from));
+                if let Some(os) = os {
+                    *os_builds.entry(os.chars().take(64).collect()).or_default() += 1;
+                }
+            }
+        }
+        conn.execute(
+            "DELETE FROM cluster_installs WHERE cluster_id = ?1",
+            params![id],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO cluster_installs (cluster_id, install_hash)
+             SELECT ?1, install_hash FROM reports
+             WHERE cluster_id = ?1 AND quarantined = 0",
+            params![id],
+        )?;
+        conn.execute(
+            "UPDATE clusters SET count = ?2,
+                 first_seen = coalesce(?3, first_seen),
+                 last_seen = coalesce(?4, last_seen),
+                 versions = ?5, os_builds = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                count,
+                first,
+                last,
+                serde_json::to_string(&versions)?,
+                serde_json::to_string(&os_builds)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Move the given reports out of their (live, fuzzy) cluster into a new
+    /// cluster: the recovery path for a false fuzzy merge. Reports keep
+    /// their rows, receipts, timestamps and raw payloads untouched; only
+    /// cluster membership changes, and each moved report records the source
+    /// in `prev_cluster_id`. The source must keep at least one report.
+    /// Returns the new cluster id, or None for an unknown, non-fuzzy or
+    /// already-merged source, reports from another cluster, or an empty or
+    /// exhaustive selection.
+    pub fn split_reports(
+        &self,
+        report_ids: &[i64],
+        embedder: &dyn Embedder,
+    ) -> Result<Option<i64>> {
+        if report_ids.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut source: Option<i64> = None;
+        for rid in report_ids {
+            let cid: Option<Option<i64>> = tx
+                .query_row(
+                    "SELECT cluster_id FROM reports WHERE id = ?1 AND quarantined = 0",
+                    params![rid],
+                    |r| r.get::<_, Option<i64>>(0),
+                )
+                .optional()?;
+            let Some(cid) = cid.flatten() else {
+                return Ok(None);
+            };
+            match source {
+                None => source = Some(cid),
+                Some(s) if s == cid => {}
+                Some(_) => return Ok(None),
+            }
+        }
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let live = source;
+        let Some(row) = Self::cluster_from(&tx, live)? else {
+            return Ok(None);
+        };
+        if row.merged_into.is_some() || row.fingerprint.is_some() {
+            return Ok(None);
+        }
+        let total: i64 = tx.query_row(
+            "SELECT count(*) FROM reports WHERE cluster_id = ?1 AND quarantined = 0",
+            params![live],
+            |r| r.get(0),
+        )?;
+        let distinct: i64 = report_ids
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as i64;
+        if total - distinct < 1 {
+            return Ok(None);
+        }
+        let at = crate::app::now_unix();
+        tx.execute(
+            "INSERT INTO clusters (app, kind, fingerprint, title, first_seen, last_seen)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?4)",
+            params![
+                row.app,
+                row.kind,
+                neutral_title(&row.app, &row.kind),
+                at as i64
+            ],
+        )?;
+        let new_id = tx.last_insert_rowid();
+        for rid in report_ids {
+            tx.execute(
+                "UPDATE reports SET prev_cluster_id = ?2, cluster_id = ?3 WHERE id = ?1",
+                params![rid, live, new_id],
+            )?;
+        }
+        Self::rebuild_stats(&tx, live)?;
+        Self::rebuild_stats(&tx, new_id)?;
+        Self::refresh_fuzzy_content(&tx, live, embedder)?;
+        Self::refresh_fuzzy_content(&tx, new_id, embedder)?;
+        tx.commit()?;
+        Ok(Some(new_id))
+    }
+
+    /// Undo a direct manual merge: move the reports and follows that
+    /// `merge_clusters` folded out of `from` back into it, clear the
+    /// `merged_into` redirect, and rebuild both clusters' counters, titles
+    /// and centroids from the reports that remain on each side. Report rows
+    /// are never rewritten. Returns false when `from` is not currently
+    /// merged away, when nothing moved in by that merge survives, or when a
+    /// merge chain has built on the target (split is the recovery path for
+    /// those cases). Merges made before provenance was recorded have no
+    /// movable reports and report false.
+    pub fn unmerge_cluster(&self, from: i64, embedder: &dyn Embedder) -> Result<bool> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let Some(row) = Self::cluster_from(&tx, from)? else {
+            return Ok(false);
+        };
+        let Some(into_raw) = row.merged_into else {
+            return Ok(false);
+        };
+        let into = Self::resolve(&tx, into_raw)?;
+        // A chain built on this merge (another cluster merged into the
+        // target, or into `from` before it) makes the provenance ambiguous.
+        let chained: i64 = tx.query_row(
+            "SELECT count(*) FROM clusters WHERE merged_into = ?1 AND id != ?2",
+            params![into, from],
+            |r| r.get(0),
+        )?;
+        if chained > 0 {
+            return Ok(false);
+        }
+        let movable: i64 = tx.query_row(
+            "SELECT count(*) FROM reports
+             WHERE cluster_id = ?1 AND prev_cluster_id = ?2 AND quarantined = 0",
+            params![into, from],
+            |r| r.get(0),
+        )?;
+        if movable == 0 {
+            return Ok(false);
+        }
+        // Notices for follows that move back follow them; notices deleted as
+        // duplicates during the merge cannot be restored.
+        tx.execute(
+            "UPDATE notices SET cluster_id = ?2 WHERE cluster_id = ?1
+             AND token_hash IN (SELECT token_hash FROM follows
+                                WHERE cluster_id = ?1 AND prev_cluster_id = ?2)",
+            params![into, from],
+        )?;
+        tx.execute(
+            "UPDATE follows SET prev_cluster_id = NULL, cluster_id = ?2
+             WHERE cluster_id = ?1 AND prev_cluster_id = ?2",
+            params![into, from],
+        )?;
+        tx.execute(
+            "UPDATE reports SET prev_cluster_id = NULL, cluster_id = ?2
+             WHERE cluster_id = ?1 AND prev_cluster_id = ?2",
+            params![into, from],
+        )?;
+        tx.execute(
+            "UPDATE clusters SET merged_into = NULL WHERE id = ?1",
+            params![from],
+        )?;
+        Self::rebuild_stats(&tx, into)?;
+        Self::rebuild_stats(&tx, from)?;
+        Self::refresh_fuzzy_content(&tx, into, embedder)?;
+        Self::refresh_fuzzy_content(&tx, from, embedder)?;
+        Self::prune_empty(&tx)?;
         tx.commit()?;
         Ok(true)
     }

@@ -211,6 +211,104 @@ impl Embedder for HttpEmbedder {
     }
 }
 
+/// Minimum token-set Jaccard for the minimal-pair discriminator below.
+const TWIN_MIN_JACCARD: f64 = 0.30;
+/// Minimum longest-common-subsequence ratio (over the longer token
+/// sequence) for the minimal-pair discriminator below.
+const TWIN_MIN_LCS_RATIO: f64 = 0.50;
+/// Token sequences longer than this are truncated for the discriminator, so
+/// a hostile report cannot make the LCS table quadratic in its body size.
+const TWIN_MAX_TOKENS: usize = 256;
+
+/// The tokens the lexical discriminator compares: what the user said (title,
+/// want, notes) and what went wrong (marker messages), once each. Log lines,
+/// symbols and event names are excluded on purpose: they are context every
+/// report for an app shares, and letting them dominate the comparison would
+/// veto genuine paraphrases that merely share the same logs. Reports with
+/// almost no user text (log-only problems) fall back to the full matching
+/// text [`report_text`] uses.
+pub fn discriminator_tokens(r: &Report) -> Vec<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for s in [&r.title, &r.want, &r.notes].into_iter().flatten() {
+        parts.push(s);
+    }
+    for m in &r.markers {
+        if let Some(msg) = &m.message {
+            parts.push(msg);
+        }
+    }
+    let toks = tokens(&parts.join("\n"));
+    if toks.len() < 3 {
+        tokens(&report_text(r))
+    } else {
+        toks
+    }
+}
+
+/// Whether both reports carry the same title, token for token. Manual and
+/// feature reports are filed under a short title the user chose for the
+/// problem, so an identical title is strong evidence for one problem and
+/// the twin veto stands down for that pair: their shared title segment
+/// would otherwise inflate the template similarity of two paraphrases.
+pub fn same_title(a: &Report, b: &Report) -> bool {
+    let (Some(x), Some(y)) = (&a.title, &b.title) else {
+        return false;
+    };
+    let tx: std::collections::BTreeSet<String> = tokens(x).into_iter().collect();
+    let ty: std::collections::BTreeSet<String> = tokens(y).into_iter().collect();
+    !tx.is_empty() && tx == ty
+}
+
+fn lcs_len(a: &[String], b: &[String]) -> usize {
+    let mut dp = vec![0usize; b.len() + 1];
+    for x in a {
+        let mut prev = 0usize;
+        for (j, y) in b.iter().enumerate() {
+            let cur = dp[j + 1];
+            dp[j + 1] = if x == y {
+                prev + 1
+            } else {
+                dp[j + 1].max(dp[j])
+            };
+            prev = cur;
+        }
+    }
+    dp[b.len()]
+}
+
+/// True when two token sequences read as the same sentence with the key word
+/// swapped: they share a substantial template (token Jaccard at least
+/// [`TWIN_MIN_JACCARD`], and at least half of the longer sequence is a common
+/// subsequence in order) yet each side carries tokens the other lacks. That
+/// is the shape of "video playback stutters" against "audio playback
+/// stutters", which sentence embeddings score as near-identical but which are
+/// different problems. Genuine paraphrases reword enough that the common
+/// subsequence collapses, and identical or subset texts have no token on one
+/// side to clash with, so neither is vetoed. On the labelled fixtures in
+/// `tests/fixtures/` this blocks 10 of 10 hard negatives and 0 of 84
+/// same-problem pairs at these constants; it can still refuse a true
+/// paraphrase that differs by a single swapped word, which is the
+/// precision-first trade the threshold already makes.
+pub fn is_minimal_pair_twin(a: &[String], b: &[String]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a: &[String] = &a[..a.len().min(TWIN_MAX_TOKENS)];
+    let b: &[String] = &b[..b.len().min(TWIN_MAX_TOKENS)];
+    let set_a: std::collections::BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let set_b: std::collections::BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    if set_a.is_subset(&set_b) || set_b.is_subset(&set_a) {
+        return false;
+    }
+    let inter = set_a.intersection(&set_b).count();
+    let union = set_a.len() + set_b.len() - inter;
+    if union == 0 || inter as f64 / (union as f64) < TWIN_MIN_JACCARD {
+        return false;
+    }
+    let lcs = lcs_len(a, b) as f64;
+    lcs / a.len().max(b.len()) as f64 >= TWIN_MIN_LCS_RATIO
+}
+
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
