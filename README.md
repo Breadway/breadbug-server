@@ -77,20 +77,35 @@ Checklist (nothing here is done by CI):
    repo, then `./deploy.sh` there.
 2. On Hestia: `/srv/breadbug-symbols` (written by the release pipelines,
    mounted read-only), a `.env` with `BREADBUG_ADMIN_TOKEN_SHA256`
-   (`printf '%s' "$TOKEN" | sha256sum`), optionally the breadboard URL and a
-   token file.
+   (`printf '%s' "$TOKEN" | sha256sum`) and `BREADBUG_PUBLIC_BIND` set to the
+   host Tailscale address (so the LAN cannot bypass the edge), optionally
+   the breadboard URL and a token file.
 3. `docker compose -f packaging/docker-compose.yml up -d --build`. This also
    starts the `breadbug-embed` sentence-embedding sidecar (CPU, no published
    port, model cached in a named volume). Check
    `curl -s http://127.0.0.1:8120/healthz` on Hestia and the public hostname.
-4. Confirm the log line `clustering uses the local embedding service` names
+4. Install the network isolation rules before trusting the deploy. A bridge
+   network alone still lets the container reach every host-published
+   service on the gateway, so install `packaging/network-isolation.sh` to
+   `/usr/local/sbin/breadbug-network-isolation.sh` and
+   `packaging/breadbug-network-isolation.service` to
+   `/etc/systemd/system/`, then `systemctl daemon-reload` and
+   `systemctl enable --now breadbug-network-isolation.service`. Verify from
+   inside the container namespace that a host-published port on the gateway
+   is now refused, for example with
+   `docker run --rm --network container:breadbug-server alpine:3.20 wget -qO- -T 3 http://<gateway>:<host-published-port>/`
+   (take `<gateway>` from `docker network inspect packaging_breadbug`), and
+   that `curl -s http://127.0.0.1:8120/healthz` on the host still answers.
+   Re-run the unit after changing networks (`systemctl restart
+   breadbug-network-isolation.service`); see `docs/threat-model.md`.
+5. Confirm the log line `clustering uses the local embedding service` names
    `http:all-MiniLM-L6-v2`; if it says the built-in embedder, the URL did not
    resolve to a private address and clustering silently degraded.
-5. Reach the admin UI only over Tailscale/LAN at `127.0.0.1:8121` on Hestia
+6. Reach the admin UI only over Tailscale/LAN at `127.0.0.1:8121` on Hestia
    (for example through an SSH tunnel); it is never routed publicly.
-6. Point `endpoint` in `breadbug.toml` (default `https://bugs.breadway.dev`)
+7. Point `endpoint` in `breadbug.toml` (default `https://bugs.breadway.dev`)
    at it from a test machine and send a saved test report.
-7. Before changing the model or threshold, re-run the evaluation in
+8. Before changing the model or threshold, re-run the evaluation in
    `docs/embedding-eval.md`. Switching models re-embeds clusters on the next
    maintenance pass; changing the threshold does not re-cluster existing
    reports.
