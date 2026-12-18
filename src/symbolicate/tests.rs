@@ -243,6 +243,139 @@ fn unmapped_addresses_are_unresolved_not_wrong() {
     ));
 }
 
+/// Assemble a tiny fixture with explicit line rows: the call instruction is
+/// line 10 and the instruction after it is line 11, so a return address (the
+/// instruction after the call) differs from the call site by exactly one byte
+/// regardless of compiler code generation. Returns (path, build_id, return
+/// address).
+fn build_return_address_fixture(dir: &Path) -> (PathBuf, String, u64) {
+    super::clear_worker_limits();
+    if let Ok(worker) = std::env::current_exe() {
+        std::env::set_var("BREADBUG_SYMBOL_WORKER_BIN", worker);
+    }
+    let src = dir.join("fixture.s");
+    std::fs::write(
+        &src,
+        r#"
+.file 1 "fixture.s"
+.text
+.globl callee_fn
+.type callee_fn, @function
+callee_fn:
+    .loc 1 20 0
+    mov $7, %eax
+    ret
+.size callee_fn, .-callee_fn
+
+.globl caller_fn
+.type caller_fn, @function
+caller_fn:
+    .loc 1 9 0
+    sub $8, %rsp
+    .loc 1 10 0
+    call callee_fn
+.globl caller_ret
+caller_ret:
+    .loc 1 11 0
+    mov %eax, %eax
+    .loc 1 12 0
+    add $8, %rsp
+    ret
+.size caller_fn, .-caller_fn
+
+.globl main
+.type main, @function
+main:
+    sub $8, %rsp
+    call caller_fn
+    xor %eax, %eax
+    add $8, %rsp
+    ret
+.size main, .-main
+.section .note.GNU-stack,"",@progbits
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("fixture");
+    let mut command = Command::new("cc");
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        command.pre_exec(|| {
+            super::clear_worker_limits();
+            Ok(())
+        });
+    }
+    let status = command
+        .args(["-g", "-Wl,--build-id", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .status()
+        .expect("cc is available");
+    assert!(status.success());
+    let data = std::fs::read(&bin).unwrap();
+    let file = object::File::parse(&*data).unwrap();
+    let build_id = hex(file.build_id().unwrap().unwrap());
+    let return_addr = file
+        .symbols()
+        .find(|s| s.name() == Ok("caller_ret"))
+        .expect("caller_ret symbol")
+        .address();
+    (bin, build_id, return_addr)
+}
+
+#[test]
+fn panic_return_addresses_resolve_to_call_site_but_crash_fault_ips_stay_exact() {
+    let work = tempfile::tempdir().unwrap();
+    let (bin, id, return_addr) = build_return_address_fixture(work.path());
+    let store_dir = tempfile::tempdir().unwrap();
+    install(store_dir.path(), &bin, &id);
+    let store = SymbolStore::new(store_dir.path());
+
+    let mut r: Report = serde_json::from_value(json!({
+        "schema": 1, "report_type": "crash", "created_unix": 1, "app": {"id": "clip"},
+        "markers": [
+            {"t": 1, "kind": "panic", "frames": [
+                {"module": "fixture", "offset": return_addr, "build_id": id}
+            ]},
+            {"t": 2, "kind": "crash", "signal": "SIGSEGV", "frames": [
+                {"module": "fixture", "offset": return_addr, "build_id": id}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let stats = store.symbolicate(&mut r);
+    assert_eq!(stats.resolved, 2);
+
+    let panic_frame = &r.markers[0].frames[0];
+    assert_eq!(
+        panic_frame.line,
+        Some(10),
+        "panic frames are return addresses and resolve to the call site: {panic_frame:?}"
+    );
+    assert!(panic_frame
+        .file
+        .as_deref()
+        .is_some_and(|f| f.ends_with("fixture.s")));
+    assert!(
+        panic_frame
+            .symbol
+            .as_deref()
+            .is_some_and(|s| s.contains("caller_fn")),
+        "{panic_frame:?}"
+    );
+
+    let crash_frame = &r.markers[1].frames[0];
+    assert_eq!(
+        crash_frame.line,
+        Some(11),
+        "crash frames are faulting IPs and keep exact lookup: {crash_frame:?}"
+    );
+    assert!(crash_frame
+        .file
+        .as_deref()
+        .is_some_and(|f| f.ends_with("fixture.s")));
+}
+
 #[test]
 fn only_the_top_frames_are_symbolicated() {
     let dir = tempfile::tempdir().unwrap();
