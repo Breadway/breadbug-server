@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().with_name("network-isolation.sh")
 
@@ -121,15 +122,23 @@ class NetworkIsolationScriptTest(unittest.TestCase):
         self._command_prefix = self._script_prefix()
 
     def _script_prefix(self):
+        # Return the complete script invocation prefix (executable and any
+        # wrapper arguments) so _run only appends mode/arguments.
         if os.geteuid() == 0:
-            return []
-        probe = subprocess.run(
-            ["unshare", "-Ur", "true"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if probe.returncode == 0:
-            return ["unshare", "-Ur"]
+            return [str(SCRIPT)]
+        probe_env = os.environ.copy()
+        probe_env["PATH"] = str(self.bin_dir) + os.pathsep + probe_env.get("PATH", "")
+        try:
+            probe = subprocess.run(
+                ["unshare", "-Ur", "true"],
+                env=probe_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            probe = None
+        if probe is not None and probe.returncode == 0:
+            return ["unshare", "-Ur", str(SCRIPT)]
         # Unprivileged user namespaces are unavailable. Run an otherwise
         # identical copy with the root guard bypassed so sudo cannot recurse.
         root_guard = (
@@ -174,7 +183,7 @@ class NetworkIsolationScriptTest(unittest.TestCase):
         env["BREADBUG_NETWORK"] = "testnet"
         env.update(extra_env or {})
         return subprocess.run(
-            [*self._command_prefix, str(SCRIPT), *args],
+            [*self._command_prefix, *args],
             cwd=self.root,
             env=env,
             text=True,
@@ -239,6 +248,42 @@ class NetworkIsolationScriptTest(unittest.TestCase):
         second_calls = self._calls()[first_log_len:]
         self.assertTrue(second_calls)
         self.assertTrue(all(call[0] == "-C" for call in second_calls))
+
+    def test_fallback_without_unprivileged_namespaces(self):
+        self._write_stub("unshare", "#!/bin/sh\nexit 1\n")
+        with mock.patch.object(os, "geteuid", return_value=1000):
+            prefix = self._script_prefix()
+        self.assertEqual(len(prefix), 1)
+        self.assertNotEqual(prefix[0], str(SCRIPT))
+        self.assertTrue(prefix[0].endswith("network-isolation-test.sh"))
+        self._command_prefix = prefix
+
+        applied = self._run()
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertIn("other docker subnets denied: 2", applied.stdout)
+        calls = self._calls()
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertNotIn(":", " ".join(call))
+        self.assertEqual(len(self._rules()), 13)
+
+        self.log.unlink()
+        self.state.unlink()
+        seed = [
+            {
+                "chain": "DOCKER-USER",
+                "args": ["-s", "172.24.0.0/16", "-d", "192.168.1.0/24", "-j", "DROP"],
+            }
+        ]
+        self.state.write_text(json.dumps(seed))
+        failed = self._run(
+            extra_env={
+                "IPTABLES_FAIL_MATCH": "INPUT 1 -s 172.24.0.0/16 -d 172.24.0.1 -p tcp --dport 53 -j ACCEPT"
+            }
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("rolled back", failed.stderr)
+        self.assertEqual(self._rules(), seed)
 
     def test_failed_apply_rolls_back_added_rules_and_exits_nonzero(self):
         seed = [
