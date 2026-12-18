@@ -1,0 +1,14 @@
+[Unit]
+Description=Host firewall isolation for the breadbug-server bridge network
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/breadbug-network-isolation.sh
+# Set BREADBUG_EMBED_HOST_PORT in a drop-in if the embedding service moves
+# onto the host (see packaging/network-isolation.sh).
+
+[Install]
+WantedBy=multi-user.target

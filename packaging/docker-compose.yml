@@ -4,8 +4,18 @@
 # the host, no shared credentials, non-root, read-only root filesystem and no
 # capabilities. A compromise of this container must reach nothing else.
 #
-# Only the public intake port is published for Aegis (over Tailscale). The
-# admin port is bound to loopback on the host and is never routed publicly.
+# The bridge network alone does not provide that last part: host-published
+# services answer on the bridge gateway. Install
+# packaging/network-isolation.sh (see the README deploy checklist) so host
+# firewall rules deny this subnet's traffic to the gateway, the LAN and
+# every other Docker network. Do not mark the network internal instead:
+# Docker does not honour published ports for containers that sit only on
+# internal networks, and the intake must stay reachable through its
+# published port.
+#
+# Only the public intake port is published for Aegis (over Tailscale; set
+# BREADBUG_PUBLIC_BIND to the host Tailscale address in the operator .env).
+# The admin port is bound to loopback on the host and is never routed publicly.
 services:
   breadbug-server:
     image: breadbug-server:local
@@ -14,7 +24,7 @@ services:
     container_name: breadbug-server
     restart: unless-stopped
     ports:
-      - "8120:8120"
+      - "${BREADBUG_PUBLIC_BIND:-0.0.0.0}:8120:8120"
       - "127.0.0.1:8121:8121"
     environment:
       BREADBUG_TRUST_PROXY: "1"

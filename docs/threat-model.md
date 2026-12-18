@@ -19,8 +19,26 @@ byte as hostile. This is what the server defends against and how.
 | Notification pile-up | Notices are one row per follow per transition text; reads are a non-destructive peek and the client acks ids, delivered rows are kept for dedup, unfollowing discards pending notices |
 | Replay / duplicates | An identical payload from the same install returns the original receipt |
 | Re-identification via free text | Notes and logs are scrubbed client- and server-side; raw reports are deleted after 90 days and on request. Deleting or purging a report also takes it out of its cluster: a fuzzy cluster's note-derived title and embedding centroid are rebuilt from the reports that remain, its install hash is dropped once no report from that install is left, and an empty cluster nobody acted on is removed. A cluster a human acted on (linked issue or merge target) is kept, but once no reports remain its title is replaced with a neutral `"<kind> report for <app>"` and its centroid is cleared, so the link survives without the note |
-| Container compromise | Own network and volume, non-root, read-only rootfs, no capabilities, no host mounts, no shared credentials |
+| Container compromise | Own network and volume, non-root, read-only rootfs, no capabilities, no host mounts, no shared credentials, plus host firewall rules (`packaging/network-isolation.sh`) denying the bridge subnet traffic to the gateway, the host LAN, the tailnet range and every other Docker network |
 | Stale data on disk | `secure_delete` and WAL truncation after deletes |
+
+Network isolation: the compose bridge network by itself is not a boundary,
+in either direction. Host-published services answer on the bridge gateway,
+and an internal bridge network would stop Docker honouring the published
+intake port, so the boundary is enforced on the host instead.
+`packaging/network-isolation.sh`, installed as a boot-time systemd unit (see
+the README deploy checklist), denies traffic originating from the
+breadbug subnet to the bridge gateway, the host LAN, the tailnet range and
+every other Docker subnet, and drops other traffic from that subnet
+destined for the host itself. Established replies, same-subnet traffic to
+the embedding sidecar and DNS to the Docker embedded resolver on the
+gateway are allowed explicitly. Outbound internet traffic stays allowed
+for board promotion; the server already refuses embed URLs that resolve
+outside loopback or private space, so report text is not sent there.
+Re-run the unit after adding or removing Docker networks, because the set
+of denied subnets is enumerated when the script runs. If the embedding
+service moves onto the host, set `BREADBUG_EMBED_HOST_PORT` for the
+gateway port it listens on so the script allows exactly that path.
 
 Out of scope for v1: screenshots, process memory, user accounts.
 
