@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::schema::{Frame, Report};
+use crate::schema::{Frame, MarkerKind, Report};
 
 /// Largest symbol file the server will open. A 1 GiB artifact is far beyond
 /// the container's safe working set, so the worker refuses it.
@@ -118,38 +118,54 @@ impl SymbolStore {
 
     /// Fill in `symbol`, `file` and `line` on frames that have a build-id and
     /// offset but no symbol. Only the top frames of the stacks that matter.
+    ///
+    /// Panic marker frames come from libc backtrace and are return addresses:
+    /// each points to the instruction after the call, so call-site lookup uses
+    /// offset - 1. Native crash frames carry the faulting instruction pointer
+    /// and are looked up at the exact offset.
     pub fn symbolicate(&self, report: &mut Report) -> Stats {
         let mut stats = Stats::default();
-        let mut stacks: Vec<&mut Vec<Frame>> = Vec::new();
         for m in report.markers.iter_mut() {
-            stacks.push(&mut m.frames);
+            self.symbolicate_frames(&mut m.frames, m.kind == MarkerKind::Panic, &mut stats);
         }
-        stacks.push(&mut report.live_stack);
-        for frames in stacks {
-            for f in frames.iter_mut().take(MAX_FRAMES_PER_STACK) {
-                if f.symbol.is_some() {
-                    continue;
+        self.symbolicate_frames(&mut report.live_stack, false, &mut stats);
+        stats
+    }
+
+    fn symbolicate_frames(&self, frames: &mut [Frame], return_addresses: bool, stats: &mut Stats) {
+        for f in frames.iter_mut().take(MAX_FRAMES_PER_STACK) {
+            if f.symbol.is_some() {
+                continue;
+            }
+            let (Some(id), Some(off)) = (f.build_id.as_deref(), f.offset) else {
+                continue;
+            };
+            let lookup = if return_addresses {
+                let adjusted = off.saturating_sub(1);
+                match self.lookup(id, adjusted) {
+                    // Keep exact resolution if -1 lands nowhere (for example
+                    // a synthetic frame at the start of the module).
+                    Lookup::Unresolved => self.lookup(id, off),
+                    found => found,
                 }
-                let (Some(id), Some(off)) = (f.build_id.as_deref(), f.offset) else {
-                    continue;
-                };
-                match self.lookup(id, off) {
-                    Lookup::Resolved(r) => {
-                        if r.function.is_some() {
-                            stats.resolved += 1;
-                        }
-                        f.symbol = r.function;
-                        f.file = r.file.map(|p| tidy_path(&p));
-                        f.line = r.line;
+            } else {
+                self.lookup(id, off)
+            };
+            match lookup {
+                Lookup::Resolved(r) => {
+                    if r.function.is_some() {
+                        stats.resolved += 1;
                     }
-                    Lookup::MissingSymbols => {
-                        stats.missing_build_ids.insert(id.to_string());
-                    }
-                    Lookup::Unresolved => {}
+                    f.symbol = r.function;
+                    f.file = r.file.map(|p| tidy_path(&p));
+                    f.line = r.line;
                 }
+                Lookup::MissingSymbols => {
+                    stats.missing_build_ids.insert(id.to_string());
+                }
+                Lookup::Unresolved => {}
             }
         }
-        stats
     }
 }
 
