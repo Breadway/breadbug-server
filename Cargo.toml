@@ -15,13 +15,13 @@ path = "src/main.rs"
 
 [dependencies]
 url = "2"
-addr2line = "0.25"
+addr2line = "0.27"
 anyhow = "1"
 axum = "0.8"
 bread-scrub = { git = "https://git.breadway.dev/Breadway/bread", branch = "feature/breadbug-scrubber" }
 hex = "0.4"
 hmac = "0.12"
-object = { version = "0.37", default-features = false, features = ["read", "std"] }
+object = { version = "0.41", default-features = false, features = ["read", "std"] }
 rand = "0.9"
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
