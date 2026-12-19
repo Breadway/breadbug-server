@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use crate::schema::{Frame, MarkerKind, Report};
 
-/// Largest symbol file the server will open. A 1 GiB artifact is far beyond
-/// the container's safe working set, so the worker refuses it.
-pub const MAX_SYMBOL_FILE: u64 = 32 * 1024 * 1024;
+/// Largest symbol file the server will open. CI-built debuginfo for the
+/// larger apps is 64-110 MiB per binary (breadpad/breadman, ECO-67), so
+/// the cap must clear those with headroom; the worker timeout still
+/// bounds parse time for anything legitimately large.
+pub const MAX_SYMBOL_FILE: u64 = 512 * 1024 * 1024;
 
 /// CPU and wall-clock ceiling for one isolated lookup worker.
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(15);
