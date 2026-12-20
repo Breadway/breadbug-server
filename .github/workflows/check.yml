@@ -4,6 +4,8 @@ name: check
 # .forgejo/workflows/check.yml job on ubuntu-latest so both runners execute the
 # same commit while the Forgejo job remains the fallback.
 on:
+  pull_request:
+    branches: ['main']
   push:
     branches: ['feature/**', 'fix/**', 'main']
   workflow_dispatch:
