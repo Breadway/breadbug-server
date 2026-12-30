@@ -31,6 +31,14 @@ pub fn default_projects() -> HashMap<String, String> {
         ("bakery", "ECO"),
         ("breadd", "BREAD"),
         ("settings", "BSET"),
+        ("knead", "KNEAD"),
+        ("shell", "KNEAD"),
+        ("bin", "BIN"),
+        ("web", "WEB"),
+        ("pair", "PAIR"),
+        ("ram", "RAM"),
+        ("calc", "BOS"),
+        ("edit", "BOS"),
     ]
     .into_iter()
     .map(|(a, p)| (a.to_string(), p.to_string()))

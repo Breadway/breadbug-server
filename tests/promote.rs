@@ -125,8 +125,15 @@ fn mock_board() -> Mock {
 }
 
 fn state(board: Option<&Mock>) -> (Arc<AppState>, tempfile::TempDir) {
+    state_with(board, |_| {})
+}
+
+fn state_with(
+    board: Option<&Mock>,
+    change: impl FnOnce(&mut Config),
+) -> (Arc<AppState>, tempfile::TempDir) {
     let d = tempfile::tempdir().unwrap();
-    let cfg = Config {
+    let mut cfg = Config {
         data_dir: d.path().to_path_buf(),
         per_install_per_hour: 1000,
         per_network_per_hour: 1000,
@@ -138,6 +145,7 @@ fn state(board: Option<&Mock>) -> (Arc<AppState>, tempfile::TempDir) {
         lifecycle_inline: true,
         ..Config::default()
     };
+    change(&mut cfg);
     (
         AppState::new(cfg, Db::open_memory().unwrap(), vec![5u8; 32]),
         d,
@@ -835,4 +843,92 @@ async fn manual_and_request_promotion_retry_and_double_promote() {
         .filter(|r| r.path == "/api/issues")
         .count();
     assert_eq!(creates, 2, "one failed attempt plus one success");
+}
+
+fn issues(board: &Mock) -> usize {
+    let seen = board.seen.lock().unwrap();
+    seen.iter()
+        .filter(|r| r.method == "POST" && r.path == "/api/issues")
+        .count()
+}
+
+fn crash_in(symbol: &str) -> Value {
+    let mut v = crash("0.3.1", symbol);
+    v["markers"][0]["frames"] = json!([{ "symbol": symbol }, { "symbol": "clip::main" }]);
+    v
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_is_filed_by_itself_once() {
+    let board = mock_board();
+    let (st, _d) = state_with(Some(&board), |c| c.auto_file_score = Some(100));
+    let first = post(&st, 1, &crash("0.3.1", "boom")).await;
+    post(&st, 2, &crash("0.3.1", "boom")).await;
+    assert_eq!(issues(&board), 1);
+    let c = st.db.cluster(cluster_id(&st, &first)).unwrap().unwrap();
+    assert!(c.issue_key.is_some());
+
+    post(&st, 3, &request("Pin entries", "pin", "why")).await;
+    assert_eq!(issues(&board), 1, "a wish is left to the inbox");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_filed_by_itself_unless_asked_for() {
+    let board = mock_board();
+    let (st, _d) = state(Some(&board));
+    post(&st, 1, &crash("0.3.1", "boom")).await;
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || maintain(&st2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(issues(&board), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_stops_at_the_daily_limit() {
+    let board = mock_board();
+    let (st, _d) = state_with(Some(&board), |c| {
+        c.auto_file_score = Some(100);
+        c.auto_file_per_day = 2;
+    });
+    for (n, at) in [
+        "clip::sync::run",
+        "clip::paste::open",
+        "clip::image::decode",
+    ]
+    .iter()
+    .enumerate()
+    {
+        post(&st, n + 1, &crash_in(at)).await;
+    }
+    assert_eq!(st.db.clusters().unwrap().len(), 3);
+    assert_eq!(issues(&board), 2);
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || maintain(&st2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(issues(&board), 2, "the hourly pass keeps to it too");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_filing_is_tried_again_later() {
+    let board = mock_board();
+    let (st, _d) = state_with(Some(&board), |c| {
+        c.auto_file_score = Some(100);
+        c.auto_file_per_day = 1;
+    });
+    *board.fail_create.lock().unwrap() = true;
+    let receipt = post(&st, 1, &crash("0.3.1", "boom")).await;
+    let id = cluster_id(&st, &receipt);
+    assert_eq!(st.db.cluster(id).unwrap().unwrap().issue_key, None);
+
+    *board.fail_create.lock().unwrap() = false;
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || maintain(&st2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(st.db.cluster(id).unwrap().unwrap().issue_key.is_some());
 }

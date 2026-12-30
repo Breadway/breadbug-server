@@ -56,6 +56,12 @@ pub struct Config {
     pub board_token: Option<String>,
     /// `app=PROJECT,...` overrides for the app to project mapping.
     pub board_projects: String,
+    /// Score from which a cluster gets a breadboard issue by itself. Off when
+    /// unset: then only the triage inbox files issues.
+    pub auto_file_score: Option<i32>,
+    /// Most issues filed by itself within 24 hours, so that one bad release
+    /// or a flood of made-up reports cannot bury the board.
+    pub auto_file_per_day: usize,
     /// Public base URL of this server's cluster pages. When set, a promoted
     /// issue body links back to the cluster at `<cluster_url>/<id>`. Optional.
     pub cluster_url: Option<String>,
@@ -87,6 +93,8 @@ impl Default for Config {
             board_url: None,
             board_token: None,
             board_projects: String::new(),
+            auto_file_score: None,
+            auto_file_per_day: 10,
             cluster_url: None,
             lifecycle_inline: false,
         }
@@ -162,6 +170,10 @@ impl Config {
         c.board_url = std::env::var("BREADBUG_BOARD_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        c.auto_file_score = env_parse("BREADBUG_AUTO_FILE_SCORE")?;
+        if let Some(v) = env_parse("BREADBUG_AUTO_FILE_PER_DAY")? {
+            c.auto_file_per_day = v;
+        }
         c.cluster_url = std::env::var("BREADBUG_CLUSTER_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
