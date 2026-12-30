@@ -83,13 +83,15 @@ Checklist (nothing here is done by CI):
    mounted read-only), a `.env` with `BREADBUG_ADMIN_TOKEN_SHA256`
    (`printf '%s' "$TOKEN" | sha256sum`) and `BREADBUG_PUBLIC_BIND` set to the
    host Tailscale address (so the LAN cannot bypass the edge), optionally
-   the breadboard URL and a token file.
+   `BREADBUG_BOARD_URL`, `BREADBUG_BOARD_TOKEN_SOURCE` (the token on the host,
+   owned by uid 10001 with mode 0400) and
+   `BREADBUG_BOARD_TOKEN_FILE=/run/secrets/board-token`.
 3. `docker compose -f packaging/docker-compose.yml up -d --build`. Embeddings
    come from the Arc A380 through the host-side TEI `/embed` shim on the
    packaging bridge gateway; compose pins the network to `172.24.0.0/16` with
    gateway `172.24.0.1` and pins `host.docker.internal` to that gateway, so
    `http://host.docker.internal:7311/embed` reaches the shim there. There is
-   no local embedding sidecar. Check `curl -s http://127.0.0.1:8120/healthz`
+   no local embedding sidecar. Check `curl -s http://$BREADBUG_PUBLIC_BIND:7206/healthz`
    on Hestia and the public hostname.
 4. Install the network isolation rules before trusting the deploy. A bridge
    network alone still lets the container reach every host-published
@@ -106,13 +108,14 @@ Checklist (nothing here is done by CI):
    is now refused, for example with
    `docker run --rm --network container:breadbug-server alpine:3.20 wget -qO- -T 3 http://<gateway>:<host-published-port>/`
    (take `<gateway>` from `docker network inspect packaging_breadbug`), and
-   that `curl -s http://127.0.0.1:8120/healthz` on the host still answers.
+   that `curl -s http://$BREADBUG_PUBLIC_BIND:7206/healthz` on the host still
+   answers.
    Re-run the unit after changing networks (`systemctl restart
    breadbug-network-isolation.service`); see `docs/threat-model.md`.
 5. Confirm the log line `clustering uses the local embedding service` names
    `http:all-MiniLM-L6-v2`; if it says the built-in embedder, the URL did not
    resolve to a private address and clustering silently degraded.
-6. Reach the admin UI only over Tailscale/LAN at `127.0.0.1:8121` on Hestia
+6. Reach the admin UI only over Tailscale/LAN at `127.0.0.1:7216` on Hestia
    (for example through an SSH tunnel); it is never routed publicly.
 7. Point `endpoint` in `breadbug.toml` (default `https://bugs.breadway.dev`)
    at it from a test machine and send a saved test report.
