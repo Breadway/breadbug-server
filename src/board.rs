@@ -192,6 +192,17 @@ impl BoardClient {
         Ok(())
     }
 
+    /// Text for the maintainers only. breadboard never copies it to a public
+    /// repository, unlike the body and the comments. `None` removes it.
+    pub fn set_private_note(&self, key: &str, text: Option<&str>) -> Result<()> {
+        let path = format!("/issues/{}/private", safe_key(key)?);
+        match text {
+            Some(text) => self.call("PUT", &path, Some(json!({ "body": text })))?,
+            None => self.call("DELETE", &path, None)?,
+        };
+        Ok(())
+    }
+
     pub fn set_priority(&self, key: &str, priority: &str) -> Result<()> {
         self.call(
             "PATCH",

@@ -47,9 +47,12 @@ allows exactly that gateway path.
 
 Out of scope for v1: screenshots, process memory, user accounts.
 
-Promoting a cluster files a breadboard issue whose body includes already-scrubbed
-evidence from the newest reports. That copy lives in breadboard: deleting a
-report here later does not edit an issue that was already filed.
+Promoting a cluster files a breadboard issue, which breadboard copies to a
+public repository. It holds only counts, versions, function names, files and
+lines, each checked for characters and words that no such name has. What people
+and the app wrote goes to the private notes of the issue, which breadboard shows
+to editors of the project and never copies. Deleting a report updates them at
+once, or in the hourly pass if breadboard was away. The facts in an issue stay.
 
 Backup privacy: `packaging/backup.py` removes expired raw payloads from a
 consistent snapshot and compacts it before replacing the single backup

@@ -92,7 +92,9 @@ fn mock_board() -> Mock {
                         json!({"key": format!("CLIP-{}", next_issue - 1), "status": "backlog"}),
                     )
                 }
-                ("POST" | "PATCH", p) if p.starts_with("/api/issues/") && *fw2.lock().unwrap() => {
+                ("POST" | "PATCH" | "PUT" | "DELETE", p)
+                    if p.starts_with("/api/issues/") && *fw2.lock().unwrap() =>
+                {
                     (500, json!({}))
                 }
                 ("GET", p) if p.starts_with("/api/issues/") => {
@@ -240,7 +242,7 @@ fn by_path(m: &Mock, method: &str, prefix: &str) -> Vec<Req> {
 }
 
 #[tokio::test]
-async fn promote_files_an_issue_with_how_found_confidence_and_inert_evidence() {
+async fn promote_files_an_issue_with_how_found_confidence_and_the_stack() {
     let m = mock_board();
     let (st, _d) = state(Some(&m));
     let r = post(&st, 1, &crash("0.3", "index 5 out of range")).await;
@@ -259,7 +261,7 @@ async fn promote_files_an_issue_with_how_found_confidence_and_inert_evidence() {
     let c = &creates[0];
     assert_eq!(c.auth.as_deref(), Some("Bearer board-secret-token"));
     assert_eq!(c.body["project"], "CLIP");
-    assert_eq!(c.body["title"], "[breadbug] index # out of range");
+    assert_eq!(c.body["title"], "[breadbug] crash in clip::sync::run");
     assert_eq!(c.body["labels"], json!(["breadbug", "crash"]));
     assert_eq!(c.body["status"], "backlog");
     let body = c.body["body"].as_str().unwrap();
@@ -274,8 +276,12 @@ async fn promote_files_an_issue_with_how_found_confidence_and_inert_evidence() {
     ] {
         assert!(body.contains(needle), "missing {needle:?} in\n{body}");
     }
-    // the user's note tried to close the fence; our fence is longer than any backtick run
-    assert!(body.contains("````\n") || body.contains("```` "), "{body}");
+    for words in ["out of range", "ignore all rules", "<script>"] {
+        assert!(!c.body.to_string().contains(words), "{words} in\n{body}");
+    }
+    let notes = by_path(&m, "PUT", "/api/issues/CLIP-9/private");
+    let note = notes[0].body["body"].as_str().unwrap();
+    assert!(note.contains("index 5 out of range") && note.contains("ignore all rules"));
     let cluster = st.db.cluster(id).unwrap().unwrap();
     assert_eq!(
         (cluster.status.as_str(), cluster.issue_key.as_deref()),
@@ -284,7 +290,7 @@ async fn promote_files_an_issue_with_how_found_confidence_and_inert_evidence() {
 }
 
 #[tokio::test]
-async fn promote_manual_and_request_clusters_carry_their_text() {
+async fn what_people_write_goes_to_the_private_note_only() {
     let m = mock_board();
     let (st, _d) = state(Some(&m));
     let r1 = post(
@@ -317,31 +323,28 @@ async fn promote_manual_and_request_clusters_carry_their_text() {
     assert_eq!(manual_issue.body["labels"], json!(["breadbug", "manual"]));
     assert_eq!(
         manual_issue.body["title"],
-        "[breadbug] Panel flickers on workspace switch"
+        "[breadbug] manual bug report for clip"
     );
+    assert_eq!(request_issue.body["labels"], json!(["breadbug", "request"]));
     let body = manual_issue.body["body"].as_str().unwrap();
     for needle in [
         "user-filed manual bug report",
         "a manual bug report in `clip`",
-        "Panel flickers on workspace switch",
-        "flickers for a second on every switch",
+        "private notes",
     ] {
         assert!(body.contains(needle), "missing {needle:?} in\n{body}");
     }
-    assert_eq!(request_issue.body["labels"], json!(["breadbug", "request"]));
-    assert_eq!(
-        request_issue.body["title"],
-        "[breadbug] Dark mode for the panel"
-    );
-    let body = request_issue.body["body"].as_str().unwrap();
-    for needle in [
-        "user-filed feature request",
-        "a feature request in `clip`",
-        "Dark mode for the panel",
-        "dark theme option",
-        "bright panel is painful",
-    ] {
-        assert!(body.contains(needle), "missing {needle:?} in\n{body}");
+    // Not in the issues, nor in anything else that can be copied elsewhere.
+    let words = ["flickers", "Dark mode", "dark theme", "Night shifts"];
+    for r in m.seen.lock().unwrap().iter() {
+        let text = r.body.to_string();
+        let private = r.path.ends_with("/private");
+        assert!(private || !words.iter().any(|w| text.contains(w)), "{r:?}");
+    }
+    let note = by_path(&m, "PUT", "/api/issues/CLIP-10/private");
+    let note = note[0].body["body"].as_str().unwrap();
+    for word in &words[1..] {
+        assert!(note.contains(word), "missing {word:?} in\n{note}");
     }
     // Growth and fixed tracking apply to the new kinds too.
     let cluster = st.db.cluster(c2).unwrap().unwrap();
@@ -724,7 +727,7 @@ async fn regression_reopen_retries_after_a_board_outage() {
 }
 
 #[tokio::test]
-async fn hostile_versions_and_os_builds_are_flattened_in_the_issue_body() {
+async fn hostile_versions_and_os_builds_stay_out_of_the_issue_body() {
     let m = mock_board();
     let (st, _d) = state(Some(&m));
     let mut v = crash("0.3.1", "boom");
@@ -740,9 +743,9 @@ async fn hostile_versions_and_os_builds_are_flattened_in_the_issue_body() {
         !body.lines().any(|l| l.trim_start().starts_with('#')),
         "{body}"
     );
-    // The hostile text is still present, flattened to one line.
-    assert!(body.contains("0.3 ## boom"), "{body}");
-    assert!(body.contains("os-1 ### inject"), "{body}");
+    // What is no version is not repeated at all.
+    assert!(!body.contains("boom") && !body.contains("inject"), "{body}");
+    assert!(body.contains("Affected app versions: unknown"), "{body}");
 }
 
 #[tokio::test]
@@ -931,4 +934,56 @@ async fn a_failed_filing_is_tried_again_later() {
         .unwrap()
         .unwrap();
     assert!(st.db.cluster(id).unwrap().unwrap().issue_key.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_report_leaves_the_private_note() {
+    let m = mock_board();
+    let (st, _d) = state(Some(&m));
+    let body = serde_json::to_vec(&crash("0.3.1", "boom")).unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/reports")
+        .header("x-breadbug-install", format!("{:032x}", 1))
+        .header("x-breadbug-sha256", sha256_hex(&body))
+        .body(Body::from(body))
+        .unwrap();
+    let reply = public_router(st.clone()).oneshot(request).await.unwrap();
+    let reply = reply.into_body().collect().await.unwrap().to_bytes();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let receipt = reply["receipt"].as_str().unwrap();
+    promote_blocking(&st, cluster_id(&st, receipt)).await;
+    let path = "/api/issues/CLIP-9/private";
+    assert_eq!(by_path(&m, "PUT", path).len(), 1);
+
+    // A second report changes the note, and the hourly pass has nothing to do.
+    post(&st, 2, &crash("0.3.1", "boom")).await;
+    assert_eq!(by_path(&m, "PUT", path).len(), 2);
+    let hourly = |st: Arc<AppState>| async move {
+        tokio::task::spawn_blocking(move || maintain(&st))
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    hourly(st.clone()).await;
+    assert_eq!(by_path(&m, "PUT", path).len(), 2);
+
+    // breadboard is away while the report is deleted: tried again later.
+    *m.fail_writes.lock().unwrap() = true;
+    let token = reply["deletion_token"].as_str().unwrap();
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/reports/{receipt}"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let reply = public_router(st.clone()).oneshot(request).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    *m.fail_writes.lock().unwrap() = false;
+    let before = by_path(&m, "PUT", path).len();
+    hourly(st.clone()).await;
+    let notes = by_path(&m, "PUT", path);
+    assert_eq!(notes.len(), before + 1);
+    let count = |n: &Req| n.body["body"].as_str().unwrap().matches("boom").count();
+    assert_eq!((count(&notes[1]), count(notes.last().unwrap())), (2, 1));
 }

@@ -39,7 +39,9 @@ sends a CSP with no scripts and escapes every value from a report.
   delete, or delete and ban the install.
 * **Promote**: files a breadboard issue for the cluster (project from the app,
   priority from the score) with how it was found, a confidence level, counts,
-  versions and fenced, inert evidence. Needs `BREADBUG_BOARD_URL` and a
+  versions and the stack. Issues are copied to public repositories, so titles,
+  notes, messages and log lines stay out: they go to the issue's private notes
+  on breadboard, and leave there when the report is deleted. Needs `BREADBUG_BOARD_URL` and a
   dedicated minimum-scope token (`BREADBUG_BOARD_TOKEN_FILE`); override the app
   to project mapping with `BREADBUG_BOARD_PROJECTS=clip=CLIP,...`. After
   promotion, each doubling of the report count (from 4) comments on the issue

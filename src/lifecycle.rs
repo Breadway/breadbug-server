@@ -118,20 +118,148 @@ fn found_by(kind: &str) -> &'static str {
     }
 }
 
-/// The issue body: how it was found, confidence, and what the bug is.
-pub fn issue_body(c: &ClusterRow, samples: &[String], cluster_url: Option<&str>) -> String {
-    let versions = c
-        .versions
+/// Text from a report that may be published: only what an identifier, a path
+/// or a version is made of. Anyone can send a report, so a field that should
+/// hold a function name can hold anything. Nothing for all other text.
+fn technical(s: &str, max: usize) -> Option<String> {
+    let s = s.trim();
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _:<>{}#$&*,;.()[]+-/='!~".contains(c);
+    // Two words in a row are somebody's text, and no name of a function.
+    let keywords = [
+        "as", "dyn", "impl", "for", "mut", "const", "fn", "unsafe", "extern", "operator",
+        "unsigned", "long",
+    ];
+    let mut parts = s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ' '));
+    let prose = parts.any(|part| {
+        let words: Vec<_> = part.split(' ').filter(|w| !w.is_empty()).collect();
+        let name = |w: &str| !keywords.contains(&w);
+        words.windows(2).any(|two| name(two[0]) && name(two[1]))
+    });
+    let ok = !s.is_empty() && s.len() <= max && s.chars().all(plain) && !s.contains("//");
+    (ok && !prose).then(|| s.to_string())
+}
+
+/// `file:line`, without the folders above the project.
+fn place(file: Option<&str>, line: Option<u64>) -> Option<String> {
+    let file = technical(file?, 200).filter(|f| !f.contains(' '))?;
+    let file = match file.contains("/home/") {
+        true => file.rsplit('/').next()?.to_string(),
+        false => crate::fingerprint::normalize_location(&file),
+    };
+    Some(line.map_or(file.clone(), |l| format!("{file}:{l}")))
+}
+
+/// Parts of the reporting itself, which are on top of the stack of a panic.
+fn is_reporting(frame: &Value) -> bool {
+    let Some(symbol) = frame["symbol"].as_str() else {
+        return false;
+    };
+    let normal = crate::fingerprint::normalize_symbol(symbol);
+    crate::fingerprint::is_noise(&normal)
+        || normal.starts_with("__rustc")
+        || frame["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("src/bug/panic.rs"))
+}
+
+/// One frame as it may be published.
+fn public_frame(frame: &Value) -> Option<String> {
+    if let Some(symbol) = frame["symbol"].as_str() {
+        let symbol = technical(symbol, 200)?;
+        let at = place(frame["file"].as_str(), frame["line"].as_u64());
+        return Some(at.map_or(symbol.clone(), |at| format!("{symbol} ({at})")));
+    }
+    let module = frame["module"].as_str()?.rsplit('/').next()?;
+    let module = technical(module, 100).filter(|m| !m.contains(' '))?;
+    Some(format!("{module}+{:#x}", frame["offset"].as_u64()?))
+}
+
+/// What a report says about where the program failed, and nothing that a person
+/// or the app wrote: no title, note, message or log line.
+#[derive(Debug, Default, PartialEq)]
+pub struct Facts {
+    signal: Option<String>,
+    location: Option<String>,
+    frames: Vec<String>,
+}
+
+pub fn facts(raw: &str) -> Facts {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Facts::default();
+    };
+    let marker = v["markers"].as_array().and_then(|m| {
+        let problem = |m: &&Value| matches!(m["kind"].as_str(), Some("panic" | "crash"));
+        m.iter().rev().find(problem)
+    });
+    let of_marker = marker
+        .and_then(|m| m["frames"].as_array())
+        .filter(|f| !f.is_empty());
+    let frames = of_marker.or(v["live_stack"].as_array());
+    let text = |key: &str| marker.and_then(|m| m[key].as_str());
+    Facts {
+        signal: text("signal")
+            .filter(|s| {
+                s.len() <= 12
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+            .map(String::from),
+        location: text("location").and_then(|l| place(Some(l), None)),
+        frames: frames
+            .into_iter()
+            .flatten()
+            .filter(|f| !is_reporting(f))
+            .filter_map(public_frame)
+            .take(8)
+            .collect(),
+    }
+}
+
+impl Facts {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn text(&self) -> String {
+        let signal = self.signal.iter().map(|s| format!("signal {s}"));
+        let location = self.location.iter().map(|l| format!("panic at {l}"));
+        let frames = self.frames.iter().map(|f| format!("  {f}"));
+        signal
+            .chain(location)
+            .chain(frames)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The title of an issue. The one of the cluster can be a person's words.
+fn issue_title(c: &ClusterRow, samples: &[Facts]) -> String {
+    let what = kind_name(&c.kind);
+    let at = samples
         .iter()
-        .map(|(v, n)| format!("{} ({n})", one_line(v, 128)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let os = c
-        .os_builds
-        .iter()
-        .map(|(v, n)| format!("{} ({n})", one_line(v, 128)))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .find_map(|f| f.frames.first().or(f.location.as_ref()));
+    match at {
+        Some(at) => format!("[breadbug] {what} in {}", one_line(at, 100)),
+        None => format!("[breadbug] {what} for {}", c.app),
+    }
+}
+
+/// The issue body: how it was found, confidence, and what the bug is. Issues
+/// are copied to public repositories, so it says that there is more to read,
+/// and where, but not what.
+pub fn issue_body(c: &ClusterRow, samples: &[Facts], cluster_url: Option<&str>) -> String {
+    let counted = |all: &std::collections::BTreeMap<String, u64>| {
+        let known = all.iter().filter_map(|(v, n)| {
+            let v = technical(v, 64).filter(|v| !v.contains(' '))?;
+            Some(format!("{v} ({n})"))
+        });
+        let known = known.collect::<Vec<_>>().join(", ");
+        if known.is_empty() {
+            "unknown".to_string()
+        } else {
+            known
+        }
+    };
     let mut b = String::new();
     b.push_str("Filed from user reports by breadbug-server.\n\n");
     b.push_str(&format!(
@@ -150,21 +278,27 @@ pub fn issue_body(c: &ClusterRow, samples: &[String], cluster_url: Option<&str>)
     ));
     b.push_str(&format!(
         "Affected app versions: {}\n\n",
-        if versions.is_empty() {
-            "unknown".into()
-        } else {
-            versions
+        counted(&c.versions)
+    ));
+    b.push_str(&format!("OS builds: {}\n\n", counted(&c.os_builds)));
+    let mut stacks: Vec<String> = Vec::new();
+    for facts in samples.iter().filter(|f| !f.is_empty()) {
+        let text = facts.text();
+        if !stacks.contains(&text) {
+            stacks.push(text);
         }
-    ));
-    b.push_str(&format!(
-        "OS builds: {}\n\n",
-        if os.is_empty() { "unknown".into() } else { os }
-    ));
-    b.push_str("Representative evidence (untrusted text from user reports, shown as data):\n\n");
-    for s in samples.iter().take(3) {
-        b.push_str(&fenced(s));
+    }
+    if !stacks.is_empty() {
+        b.push_str("Where it failed (from the reports, not checked):\n\n");
+    }
+    for stack in stacks {
+        b.push_str(&fenced(&stack));
         b.push_str("\n\n");
     }
+    b.push_str(
+        "What people and the app wrote is left out, since issues are public. Maintainers find it \
+         in the private notes of this issue on breadboard.\n\n",
+    );
     match cluster_url {
         Some(base) => b.push_str(&format!(
             "Cluster #{} in breadbug-server: {base}/{}",
@@ -175,52 +309,76 @@ pub fn issue_body(c: &ClusterRow, samples: &[String], cluster_url: Option<&str>)
     b
 }
 
-/// One compact evidence block from a stored report.
-pub fn evidence(raw: &str) -> String {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return String::new();
+/// Most of a report's text that goes into a private note.
+const NOTE_PER_REPORT: usize = 8 * 1024;
+
+/// What people and the app wrote in one report, for the private note.
+fn written(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let mut out = String::new();
+    let mut add = |name: &str, text: Option<&str>| {
+        if let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) {
+            out.push_str(&format!("{name}: {text}\n"));
+        }
     };
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(t) = v["title"].as_str().filter(|t| !t.trim().is_empty()) {
-        lines.push(format!("title: {}", one_line(t, 200)));
+    add("Title", v["title"].as_str());
+    add("Wants", v["want"].as_str());
+    add("Notes", v["notes"].as_str());
+    for m in v["markers"].as_array().into_iter().flatten() {
+        add(
+            m["kind"].as_str().unwrap_or("marker"),
+            m["message"].as_str(),
+        );
     }
-    if let Some(w) = v["want"].as_str().filter(|w| !w.trim().is_empty()) {
-        lines.push(format!("wants: {}", one_line(w, 300)));
+    let logs = v["logs"].as_array().into_iter().flatten();
+    let bad = logs.filter(|l| matches!(l["level"].as_str(), Some("WARN" | "ERROR")));
+    let bad: Vec<_> = bad.collect();
+    for l in bad.iter().rev().take(10).rev() {
+        add(l["level"].as_str().unwrap_or("log"), l["msg"].as_str());
     }
-    if let Some(m) = v["markers"].as_array().and_then(|m| m.last()) {
-        if let Some(msg) = m["message"].as_str() {
-            lines.push(format!(
-                "{}: {}",
-                m["kind"].as_str().unwrap_or("marker"),
-                one_line(msg, 200)
-            ));
+    (!out.is_empty()).then(|| out.chars().take(NOTE_PER_REPORT / 4).collect())
+}
+
+/// Bring the private note of a cluster's issue in line with the reports that
+/// still exist: a report that was deleted here must not live on there.
+pub fn sync_private_note(s: &AppState, cluster_id: i64) -> Result<()> {
+    let Some(board) = s.board() else {
+        return Ok(());
+    };
+    let Some((key, before)) = s.db.private_note(cluster_id)? else {
+        return Ok(());
+    };
+    let samples = s.db.cluster_samples(cluster_id, 5)?;
+    let parts: Vec<String> = samples
+        .iter()
+        .filter_map(|r| {
+            let version = r.app_version.as_deref().unwrap_or("unknown version");
+            let at = crate::admin::fmt_utc(r.received_at);
+            Some(format!("{at}, {version}\n{}", written(&r.raw)?))
+        })
+        .collect();
+    let now = (!parts.is_empty()).then(|| parts.join("\n"));
+    let hash = now
+        .as_ref()
+        .map(|t| crate::crypto::sha256_hex(t.as_bytes()));
+    if hash == before {
+        return Ok(());
+    }
+    board.set_private_note(&key, now.as_deref())?;
+    s.db.set_private_note(cluster_id, hash.as_deref())
+}
+
+/// Hourly, and after a deletion: every issue whose note is out of date.
+pub fn sync_private_notes(s: &AppState) -> Result<()> {
+    if s.board().is_none() {
+        return Ok(());
+    }
+    for id in s.db.clusters_with_issue()? {
+        if let Err(e) = sync_private_note(s, id) {
+            tracing::warn!(cluster = id, error = %e, "a private note was not updated");
         }
-        for f in m["frames"].as_array().into_iter().flatten().take(8) {
-            let sym = f["symbol"].as_str().map(String::from).or_else(|| {
-                Some(format!(
-                    "{}+{:#x}",
-                    f["module"].as_str()?,
-                    f["offset"].as_u64()?
-                ))
-            });
-            if let Some(s) = sym {
-                let at = match (f["file"].as_str(), f["line"].as_u64()) {
-                    (Some(file), Some(line)) => format!(" ({file}:{line})"),
-                    _ => String::new(),
-                };
-                lines.push(format!("  {}{at}", one_line(&s, 160)));
-            }
-        }
     }
-    for f in v["live_stack"].as_array().into_iter().flatten().take(8) {
-        if let Some(s) = f["symbol"].as_str() {
-            lines.push(format!("  live: {}", one_line(s, 160)));
-        }
-    }
-    if let Some(n) = v["notes"].as_str().filter(|n| !n.trim().is_empty()) {
-        lines.push(format!("user note: {}", one_line(n, 300)));
-    }
-    lines.join("\n")
+    Ok(())
 }
 
 /// Create the breadboard issue for a cluster and record it. Fails (without
@@ -237,15 +395,14 @@ pub fn promote(s: &AppState, cluster_id: i64) -> Result<String> {
         let c =
             s.db.cluster(cluster_id)?
                 .ok_or_else(|| anyhow::anyhow!("no such cluster"))?;
-        let samples: Vec<String> =
+        let samples: Vec<Facts> =
             s.db.cluster_samples(cluster_id, 3)?
                 .iter()
-                .map(|r| evidence(&r.raw))
-                .filter(|e| !e.is_empty())
+                .map(|r| facts(&r.raw))
                 .collect();
         let total = score(&c, crate::app::now_unix(), s.rules()).total;
         let priority = priority_for(total);
-        let title = format!("[breadbug] {}", one_line(&c.title, 100));
+        let title = issue_title(&c, &samples);
         let key = board.create_issue(
             &board.project_for(&c.app),
             &title,
@@ -258,6 +415,10 @@ pub fn promote(s: &AppState, cluster_id: i64) -> Result<String> {
     match result {
         Ok((key, priority)) => {
             s.db.finish_promotion(cluster_id, &key, &priority)?;
+            // The issue stands without it, and the hourly pass tries again.
+            if let Err(e) = sync_private_note(s, cluster_id) {
+                tracing::warn!(cluster = cluster_id, error = %e, "no private note yet");
+            }
             Ok(key)
         }
         Err(e) => {
@@ -365,7 +526,9 @@ pub fn after_report(s: &AppState, cluster_id: i64, report_version: Option<&str>)
             // it. (A partial failure can repeat the comment, which is
             // preferable to a silently dropped reopen.)
             if let (Some(board), Some(key)) = (s.board(), &key) {
-                let v = report_version.unwrap_or("?");
+                let v = report_version
+                    .filter(|v| valid_version(v))
+                    .unwrap_or("unknown");
                 board.comment(key, &format!("Regression: a new report arrived from version `{v}`, which is not older than the fix. Reopening."))?;
                 board.reopen(key)?;
             }

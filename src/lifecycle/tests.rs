@@ -69,19 +69,30 @@ fn growth_notifications_double() {
 }
 
 #[test]
-fn evidence_is_compact_and_flat() {
+fn facts_hold_the_place_and_nobodys_words() {
     let raw = serde_json::json!({
-        "notes": "it  broke\nbadly",
-        "markers": [{"t":1,"kind":"panic","message":"boom\nmultiline","frames":[
-            {"symbol":"clip::run","file":"clip/src/a.rs","line":4},{"module":"clip","offset":4096}]}]
+        "title": "secret title", "want": "secret wish", "notes": "secret note",
+        "logs": [{"level": "ERROR", "msg": "secret log"}],
+        "markers": [{"t": 1, "kind": "panic", "message": "secret message", "signal": "SIGABRT",
+            "location": "/home/alice/clip/src/a.rs:4:2", "frames": [
+            {"symbol": "capture_ips", "file": "src/bug/panic.rs", "line": 82},
+            {"symbol": "std::panicking::panic_with_hook"},
+            {"symbol": "<clip::Store as core::ops::Drop>::drop", "file": "clip/src/a.rs", "line": 4},
+            {"symbol": "please call alice"}, {"symbol": "alice@example.org"},
+            {"module": "/home/alice/bin/clip", "offset": 4096}]}]
     })
     .to_string();
-    let e = evidence(&raw);
-    assert!(e.contains("panic: boom multiline"));
-    assert!(e.contains("clip::run (clip/src/a.rs:4)"));
-    assert!(e.contains("clip+0x1000"));
-    assert!(e.contains("user note: it broke badly"));
-    assert_eq!(evidence("not json"), "");
+    let text = facts(&raw).text();
+    assert_eq!(
+        text,
+        "signal SIGABRT\npanic at a.rs:4:2\n  <clip::Store as core::ops::Drop>::drop (clip/src/a.rs:4)\n  clip+0x1000"
+    );
+    let private = written(&raw).unwrap();
+    for word in ["title", "wish", "note", "message", "log"] {
+        assert!(private.contains(&format!("secret {word}")), "{private}");
+    }
+    assert!(facts("not json").is_empty());
+    assert_eq!(written("not json"), None);
 }
 
 #[test]
