@@ -810,6 +810,11 @@ pub fn maintain(s: &AppState) -> Result<usize> {
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "breadboard sync failed"),
     }
+    match crate::lifecycle::file_waiting(s) {
+        Ok(n) if n > 0 => tracing::info!(filed = n, "filed waiting clusters"),
+        Ok(_) => {}
+        Err(e) => tracing::error!(error = %e, "filing waiting clusters failed"),
+    }
     Ok(purged)
 }
 

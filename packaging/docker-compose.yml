@@ -46,6 +46,10 @@ services:
       # dedicated minimum-scope token, mounted as a file, never baked in.
       BREADBUG_BOARD_URL: "${BREADBUG_BOARD_URL:-}"
       BREADBUG_BOARD_TOKEN_FILE: "${BREADBUG_BOARD_TOKEN_FILE:-}"
+      # File an issue for a cluster by itself from this score on (a crash is
+      # 100), and at most this many in 24 hours. Unset: only by hand.
+      BREADBUG_AUTO_FILE_SCORE: "${BREADBUG_AUTO_FILE_SCORE:-}"
+      BREADBUG_AUTO_FILE_PER_DAY: "${BREADBUG_AUTO_FILE_PER_DAY:-10}"
     extra_hosts:
       # Not host-gateway: Docker maps that to docker0 (172.17.0.1 on Hestia),
       # which has no shim listener and is dropped as another Docker subnet.

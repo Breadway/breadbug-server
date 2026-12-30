@@ -51,6 +51,10 @@ sends a CSP with no scripts and escapes every value from a report.
   comments and reopens the issue. Set `BREADBUG_CLUSTER_URL` to the public
   base of this server's cluster pages and promoted issues link back to the
   cluster at `<BREADBUG_CLUSTER_URL>/<id>`.
+* **Filed by itself**: with `BREADBUG_AUTO_FILE_SCORE` set, a new cluster whose
+  score reaches it is promoted without anyone looking (a crash scores 100), at
+  most `BREADBUG_AUTO_FILE_PER_DAY` (10) in 24 hours. The worst of the rest
+  follow in the hourly pass. Quarantined reports never count.
 * **Missing symbols**: build-ids the symbol store lacks.
 
 ## Running

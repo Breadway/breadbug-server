@@ -387,6 +387,8 @@ const MIGRATIONS: &[&str] = &[
     // or unmerge_cluster; NULL for reports that arrived directly.
     "ALTER TABLE reports ADD COLUMN prev_cluster_id INTEGER;
     ALTER TABLE follows ADD COLUMN prev_cluster_id INTEGER;",
+    // 14: when a cluster got its issue without anybody asking for it
+    "ALTER TABLE clusters ADD COLUMN auto_filed_at INTEGER;",
 ];
 
 impl Db {
@@ -1119,6 +1121,26 @@ impl Db {
                                  notified_count = count
              WHERE id = ?1 AND issue_key = 'pending'",
             params![id, key, priority],
+        )?;
+        Ok(())
+    }
+
+    /// Claim one of the issues that may be filed by itself since `since`. False
+    /// if there is none left. Checked and noted in one step, since reports are
+    /// followed up on several threads.
+    pub fn claim_auto_file(&self, id: i64, now: u64, since: u64, most: usize) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE clusters SET auto_filed_at = ?2
+             WHERE id = ?1 AND auto_filed_at IS NULL
+               AND (SELECT count(*) FROM clusters WHERE auto_filed_at > ?3) < ?4",
+            params![id, now as i64, since as i64, most as i64],
+        )? > 0)
+    }
+
+    pub fn release_auto_file(&self, id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE clusters SET auto_filed_at = NULL WHERE id = ?1",
+            params![id],
         )?;
         Ok(())
     }

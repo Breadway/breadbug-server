@@ -133,7 +133,7 @@ pub fn issue_body(c: &ClusterRow, samples: &[String], cluster_url: Option<&str>)
         .collect::<Vec<_>>()
         .join(", ");
     let mut b = String::new();
-    b.push_str("Filed from the breadbug triage inbox.\n\n");
+    b.push_str("Filed from user reports by breadbug-server.\n\n");
     b.push_str(&format!(
         "**How it was found:** {}, grouped by breadbug-server.\n\n",
         found_by(&c.kind)
@@ -267,6 +267,57 @@ pub fn promote(s: &AppState, cluster_id: i64) -> Result<String> {
     }
 }
 
+/// Whether a cluster is worth an issue without anybody looking at it first.
+fn is_worth_filing(s: &AppState, c: &ClusterRow) -> bool {
+    let Some(least) = s.cfg.auto_file_score else {
+        return false;
+    };
+    c.status == "new"
+        && c.issue_key.is_none()
+        && c.merged_into.is_none()
+        && score(c, crate::app::now_unix(), s.rules()).total >= least
+}
+
+/// File an issue for one cluster, if the day's limit is not reached.
+fn auto_file(s: &AppState, cluster_id: i64) -> Result<bool> {
+    let now = crate::app::now_unix();
+    let since = now.saturating_sub(crate::triage::DAY);
+    let most = s.cfg.auto_file_per_day;
+    if !s.db.claim_auto_file(cluster_id, now, since, most)? {
+        return Ok(false);
+    }
+    match promote(s, cluster_id) {
+        Ok(key) => {
+            tracing::info!(cluster = cluster_id, issue = %key, "filed an issue");
+            Ok(true)
+        }
+        Err(e) => {
+            s.db.release_auto_file(cluster_id)?;
+            Err(e)
+        }
+    }
+}
+
+/// Hourly: file what was over the limit or failed before, the worst first.
+/// Returns how many were filed.
+pub fn file_waiting(s: &AppState) -> Result<usize> {
+    if s.board().is_none() || s.cfg.auto_file_score.is_none() {
+        return Ok(0);
+    }
+    let now = crate::app::now_unix();
+    let mut waiting = s.db.clusters()?;
+    waiting.retain(|c| is_worth_filing(s, c));
+    waiting.sort_by_key(|c| std::cmp::Reverse(score(c, now, s.rules()).total));
+    let mut filed = 0;
+    for c in waiting {
+        if !auto_file(s, c.id)? {
+            break;
+        }
+        filed += 1;
+    }
+    Ok(filed)
+}
+
 fn is_power_of_two_growth(count: u64, notified: u64) -> bool {
     count >= 4 && count >= notified.saturating_mul(2)
 }
@@ -320,6 +371,11 @@ pub fn after_report(s: &AppState, cluster_id: i64, report_version: Option<&str>)
             }
             s.db.set_status(cluster_id, "regressed")?;
         }
+        return Ok(());
+    }
+
+    if s.board().is_some() && is_worth_filing(s, &c) {
+        auto_file(s, cluster_id)?;
         return Ok(());
     }
 
