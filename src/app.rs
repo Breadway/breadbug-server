@@ -380,6 +380,9 @@ fn follow_up(s: &Arc<AppState>, cluster_id: i64, version: Option<String>) {
         if let Err(e) = crate::lifecycle::after_report(&st, cluster_id, version.as_deref()) {
             tracing::error!(error = %e, "cluster follow-up failed");
         }
+        if let Err(e) = crate::lifecycle::sync_private_note(&st, cluster_id) {
+            tracing::warn!(error = %e, "a private note was not updated");
+        }
     };
     if s.cfg.lifecycle_inline {
         run();
@@ -424,6 +427,7 @@ async fn delete_report(
         return too_many(wait);
     }
     let token_hash = sha256_hex(token.as_bytes());
+    let inline = s.cfg.lifecycle_inline;
     let db = s.db.clone();
     let embedder = s.embedder.clone();
     let deleted = tokio::task::spawn_blocking(move || {
@@ -435,7 +439,14 @@ async fn delete_report(
     })
     .await;
     match deleted {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(true)) => {
+            let work = move || crate::lifecycle::sync_private_notes(&s);
+            let done = tokio::task::spawn_blocking(work);
+            if inline {
+                let _ = done.await;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Ok(false)) => err(StatusCode::NOT_FOUND, "not found"),
         _ => err(StatusCode::INTERNAL_SERVER_ERROR, "could not delete"),
     }
@@ -814,6 +825,9 @@ pub fn maintain(s: &AppState) -> Result<usize> {
         Ok(n) if n > 0 => tracing::info!(filed = n, "filed waiting clusters"),
         Ok(_) => {}
         Err(e) => tracing::error!(error = %e, "filing waiting clusters failed"),
+    }
+    if let Err(e) = crate::lifecycle::sync_private_notes(s) {
+        tracing::error!(error = %e, "updating private notes failed");
     }
     Ok(purged)
 }

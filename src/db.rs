@@ -389,6 +389,8 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE follows ADD COLUMN prev_cluster_id INTEGER;",
     // 14: when a cluster got its issue without anybody asking for it
     "ALTER TABLE clusters ADD COLUMN auto_filed_at INTEGER;",
+    // 15: hash of the private note that the issue has on breadboard
+    "ALTER TABLE clusters ADD COLUMN private_note_sha TEXT;",
 ];
 
 impl Db {
@@ -1169,6 +1171,38 @@ AND status IN ('promoted', 'regressed', 'investigating', 'new', 'fixed', 'dismis
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Clusters with an issue, also merged ones, whose issue can still have a
+    /// private note.
+    pub fn clusters_with_issue(&self) -> Result<Vec<i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM clusters WHERE issue_key IS NOT NULL AND issue_key != 'pending'",
+        )?;
+        let ids = stmt.query_map([], |r| r.get(0))?;
+        Ok(ids.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The issue of a cluster, and the hash of the private note it has.
+    pub fn private_note(&self, id: i64) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT issue_key, private_note_sha FROM clusters
+                 WHERE id = ?1 AND issue_key IS NOT NULL AND issue_key != 'pending'",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn set_private_note(&self, id: i64, sha: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE clusters SET private_note_sha = ?2 WHERE id = ?1",
+            params![id, sha],
+        )?;
+        Ok(())
     }
 
     pub fn issue_priority(&self, id: i64) -> Result<(Option<String>, u64)> {
