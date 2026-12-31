@@ -166,3 +166,9 @@ generation, so monitor job failures and rotate before restoring. Additional
 filesystem snapshots or off-site generations are outside this tool's contract
 and must be expired by the operator. Back up the private install-HMAC secret
 separately with restricted access.
+
+## License
+
+The project is licensed under the MIT License; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
