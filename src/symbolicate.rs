@@ -145,7 +145,12 @@ impl SymbolStore {
 
     fn remote_url(&self, build_id: &str) -> Option<String> {
         let base = self.remote_base.as_deref()?;
-        Some(format!("{}/{}/{}.debug", base, &build_id[..2], build_id))
+        Some(format!(
+            "{}/symbols-{}/{}.debug",
+            base,
+            &build_id[..2],
+            build_id
+        ))
     }
 
     fn fetch_remote(&self, build_id: &str) -> Option<PathBuf> {

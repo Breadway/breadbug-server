@@ -239,7 +239,7 @@ fn remote_symbols_are_fetched_by_build_id_and_cached_locally() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let bytes = std::fs::read(&bin).unwrap();
-    let expected_path = format!("/{}/{}.debug", &id[..2], id);
+    let expected_path = format!("/symbols-{}/{}.debug", &id[..2], id);
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut buf = [0u8; 4096];
