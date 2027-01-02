@@ -84,7 +84,8 @@ Checklist (nothing here is done by CI):
 2. On Hestia: the legacy `/srv/breadbug-symbols` directory can stay mounted
    read-only as a fallback. New symbols are fetched from
    `BREADBUG_SYMBOL_BASE_URL` (default
-   `https://github.com/Breadway/breadbug-symbols/releases/download`) and
+   `https://github.com/Breadway/breadbug-symbols/releases/download`; the server
+   appends `symbols-<xx>/<build-id>.debug`) and
    cached under `BREADBUG_SYMBOL_CACHE_DIR` (`/data/symbol-cache`) in the
    writable data volume. A `.env` with `BREADBUG_ADMIN_TOKEN_SHA256`
    (`printf '%s' "$TOKEN" | sha256sum`) and `BREADBUG_PUBLIC_BIND` set to the
