@@ -8,7 +8,10 @@ fn enter_symbol_worker() {
 }
 use object::{Object, ObjectSymbol};
 use serde_json::json;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::Command;
+use std::thread;
 use std::time::Instant;
 
 /// Compile a tiny binary with debug info and a GNU build-id; return
@@ -225,6 +228,80 @@ fn corrupt_symbol_files_do_not_panic_or_resolve() {
     // a directory where a file should be
     std::fs::create_dir_all(dir.path().join("ab").join("abababababababab.debug")).unwrap();
     assert_eq!(store.lookup("abababababababab", 1), Lookup::Unresolved);
+}
+
+#[test]
+fn remote_symbols_are_fetched_by_build_id_and_cached_locally() {
+    let work = tempfile::tempdir().unwrap();
+    let (bin, id, symbol_addr) = build_fixture(work.path());
+    let legacy_dir = tempfile::tempdir().unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let bytes = std::fs::read(&bin).unwrap();
+    let expected_path = format!("/{}/{}.debug", &id[..2], id);
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            request.starts_with(&format!("GET {expected_path} ")),
+            "unexpected url: {request}"
+        );
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(header.as_bytes()).unwrap();
+        stream.write_all(&bytes).unwrap();
+    });
+
+    let store = SymbolStore::with_remote(legacy_dir.path(), cache_dir.path(), Some(base));
+    match store.lookup(&id, symbol_addr + 4) {
+        Lookup::Resolved(r) => {
+            assert!(r
+                .function
+                .as_deref()
+                .is_some_and(|f| f.contains("target_fn")));
+            assert!(r.file.as_deref().is_some_and(|f| f.ends_with("fixture.rs")));
+        }
+        other => panic!("expected remote resolution, got {other:?}"),
+    }
+    server.join().unwrap();
+    let cached = cache_dir.path().join(&id[..2]).join(format!("{id}.debug"));
+    assert!(cached.is_file());
+    assert!(!legacy_dir
+        .path()
+        .join(&id[..2])
+        .join(format!("{id}.debug"))
+        .exists());
+
+    // A later lookup uses the local cache without any remote configured.
+    let cached_store = SymbolStore::with_remote(legacy_dir.path(), cache_dir.path(), None);
+    assert!(matches!(
+        cached_store.lookup(&id, symbol_addr + 4),
+        Lookup::Resolved(_)
+    ));
+}
+
+#[test]
+fn legacy_local_symbols_win_over_remote_fetch() {
+    let work = tempfile::tempdir().unwrap();
+    let (bin, id, symbol_addr) = build_fixture(work.path());
+    let legacy_dir = tempfile::tempdir().unwrap();
+    install(legacy_dir.path(), &bin, &id);
+    let cache_dir = tempfile::tempdir().unwrap();
+    let store = SymbolStore::with_remote(
+        legacy_dir.path(),
+        cache_dir.path(),
+        Some("http://127.0.0.1:1".to_string()),
+    );
+    assert!(matches!(
+        store.lookup(&id, symbol_addr + 4),
+        Lookup::Resolved(_)
+    ));
+    assert!(!cache_dir.path().join(&id[..2]).exists());
 }
 
 #[test]

@@ -52,13 +52,18 @@ services:
       # 100), and at most this many in 24 hours. Unset: only by hand.
       BREADBUG_AUTO_FILE_SCORE: "${BREADBUG_AUTO_FILE_SCORE:-}"
       BREADBUG_AUTO_FILE_PER_DAY: "${BREADBUG_AUTO_FILE_PER_DAY:-10}"
+      # Debug symbols are fetched from public GitHub release assets on demand
+      # and cached in the writable data volume. The old host symbol store is
+      # still mounted read-only below as a legacy fallback.
+      BREADBUG_SYMBOL_BASE_URL: "${BREADBUG_SYMBOL_BASE_URL:-https://github.com/Breadway/breadbug-symbols/releases/download}"
+      BREADBUG_SYMBOL_CACHE_DIR: "${BREADBUG_SYMBOL_CACHE_DIR:-/data/symbol-cache}"
     extra_hosts:
       # Not host-gateway: Docker maps that to docker0 (172.17.0.1 on Hestia),
       # which has no shim listener and is dropped as another Docker subnet.
       - "host.docker.internal:172.24.0.1"
     volumes:
       - breadbug-data:/data
-      # Debug symbols published by the release pipelines (ECO-67), read only.
+      # Legacy host symbol store (ECO-67), read-only fallback for pre-GitHub builds.
       - /srv/breadbug-symbols:/data/symbols:ro
       - ${BREADBUG_BOARD_TOKEN_SOURCE:-/dev/null}:/run/secrets/board-token:ro
     networks:

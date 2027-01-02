@@ -35,8 +35,15 @@ pub struct Config {
     /// Largest data directory the server will grow to, in bytes.
     pub max_db_bytes: u64,
     /// Debug symbols keyed by build-id (`<xx>/<build-id>.debug`), published
-    /// by the release pipeline. Defaults to `<data_dir>/symbols`.
+    /// by the release pipeline or mounted from the legacy host store.
+    /// Defaults to `<data_dir>/symbols`.
     pub symbol_dir: Option<PathBuf>,
+    /// Base URL for GitHub release symbol assets
+    /// (`<base>/<xx>/<build-id>.debug`). Unset keeps local-only lookup.
+    pub symbol_remote_base: Option<String>,
+    /// Writable cache for symbols downloaded from `symbol_remote_base`.
+    /// Defaults to `<data_dir>/symbol-cache`.
+    pub symbol_cache_dir: Option<PathBuf>,
     /// Cosine similarity at which a report joins an existing fuzzy cluster.
     /// Model-specific: 0.30 for the built-in hashing embedder, 0.50 for
     /// `all-MiniLM-L6-v2` (see docs/embedding-eval.md).
@@ -86,6 +93,8 @@ impl Default for Config {
             trust_proxy: false,
             max_db_bytes: 2 * 1024 * 1024 * 1024,
             symbol_dir: None,
+            symbol_remote_base: None,
+            symbol_cache_dir: None,
             fuzzy_threshold: 0.30,
             embed_url: None,
             embed_model: "default".to_string(),
@@ -195,6 +204,11 @@ impl Config {
         if let Some(v) = env_parse::<PathBuf>("BREADBUG_SYMBOL_DIR")? {
             c.symbol_dir = Some(v);
         }
+        c.symbol_remote_base = std::env::var("BREADBUG_SYMBOL_BASE_URL")
+            .ok()
+            .map(|v| v.trim().trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty());
+        c.symbol_cache_dir = env_parse::<PathBuf>("BREADBUG_SYMBOL_CACHE_DIR")?;
         Ok(c)
     }
 
@@ -203,5 +217,12 @@ impl Config {
         self.symbol_dir
             .clone()
             .unwrap_or_else(|| self.data_dir.join("symbols"))
+    }
+
+    /// Where remote debug symbols are cached after the first download.
+    pub fn symbol_cache_path(&self) -> PathBuf {
+        self.symbol_cache_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("symbol-cache"))
     }
 }
