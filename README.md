@@ -70,7 +70,7 @@ Configuration is environment variables (`src/config.rs`): `BREADBUG_DATA_DIR`,
 `BREADBUG_MAX_BODY_BYTES`, `BREADBUG_RETENTION_DAYS`,
 `BREADBUG_BOARD_URL`, `BREADBUG_BOARD_TOKEN_FILE` (or `BREADBUG_BOARD_TOKEN`), `BREADBUG_BOARD_PROJECTS`,
 `BREADBUG_CLUSTER_URL`,
-`BREADBUG_TRIAGE_RULES`, `BREADBUG_SYMBOL_DIR`, `BREADBUG_FUZZY_THRESHOLD`, `BREADBUG_EMBED_URL`, `BREADBUG_EMBED_MODEL`,
+`BREADBUG_TRIAGE_RULES`, `BREADBUG_SYMBOL_DIR`, `BREADBUG_SYMBOL_BASE_URL`, `BREADBUG_SYMBOL_CACHE_DIR`, `BREADBUG_FUZZY_THRESHOLD`, `BREADBUG_EMBED_URL`, `BREADBUG_EMBED_MODEL`,
 `BREADBUG_PER_INSTALL_PER_HOUR`, `BREADBUG_PER_NETWORK_PER_HOUR`,
 `BREADBUG_GLOBAL_PER_HOUR`, `BREADBUG_MAX_IN_FLIGHT`, `BREADBUG_TRUST_PROXY`
 (set behind Caddy), `BREADBUG_MAX_DB_BYTES`.
@@ -81,8 +81,12 @@ Checklist (nothing here is done by CI):
 
 1. DNS for `bugs.breadway.dev` at Aegis and the Caddy blocks from the infra
    repo, then `./deploy.sh` there.
-2. On Hestia: `/srv/breadbug-symbols` (written by the release pipelines,
-   mounted read-only), a `.env` with `BREADBUG_ADMIN_TOKEN_SHA256`
+2. On Hestia: the legacy `/srv/breadbug-symbols` directory can stay mounted
+   read-only as a fallback. New symbols are fetched from
+   `BREADBUG_SYMBOL_BASE_URL` (default
+   `https://github.com/Breadway/breadbug-symbols/releases/download`) and
+   cached under `BREADBUG_SYMBOL_CACHE_DIR` (`/data/symbol-cache`) in the
+   writable data volume. A `.env` with `BREADBUG_ADMIN_TOKEN_SHA256`
    (`printf '%s' "$TOKEN" | sha256sum`) and `BREADBUG_PUBLIC_BIND` set to the
    host Tailscale address (so the LAN cannot bypass the edge), optionally
    `BREADBUG_BOARD_URL`, `BREADBUG_BOARD_TOKEN_SOURCE` (the token on the host,

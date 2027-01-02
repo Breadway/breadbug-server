@@ -12,6 +12,7 @@
 //! not resolve" so a bad file cannot take the intake down.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ pub const MAX_SYMBOL_FILE: u64 = 512 * 1024 * 1024;
 /// CPU and wall-clock ceiling for one isolated lookup worker.
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 const CACHE_LIMIT: usize = 4096;
+const REMOTE_MISS_TTL: Duration = Duration::from_secs(300);
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Frames symbolicated per stack; the rest cannot affect the fingerprint.
 pub const MAX_FRAMES_PER_STACK: usize = 24;
 
@@ -55,7 +58,10 @@ pub struct Stats {
 
 pub struct SymbolStore {
     dir: PathBuf,
+    cache_dir: Option<PathBuf>,
+    remote_base: Option<String>,
     cache: Mutex<HashMap<(String, u64), Lookup>>,
+    remote_misses: Mutex<HashMap<String, Instant>>,
 }
 
 /// Lowercase hex, 8 to 128 chars.
@@ -74,17 +80,146 @@ impl SymbolStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
+            cache_dir: None,
+            remote_base: None,
             cache: Mutex::new(HashMap::new()),
+            remote_misses: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Where the symbol file for `build_id` lives.
+    /// Build a store with an optional remote fetch base and local cache.
+    /// Lookup order is legacy/local dir, then cache, then remote download.
+    pub fn with_remote(
+        dir: impl Into<PathBuf>,
+        cache_dir: impl Into<PathBuf>,
+        remote_base: Option<String>,
+    ) -> Self {
+        Self {
+            dir: dir.into(),
+            cache_dir: Some(cache_dir.into()),
+            remote_base: remote_base
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty()),
+            cache: Mutex::new(HashMap::new()),
+            remote_misses: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Where the local legacy symbol file for `build_id` lives.
     pub fn path_for(&self, build_id: &str) -> Option<PathBuf> {
+        valid_build_id(build_id).then(|| self.local_path(&self.dir, build_id))
+    }
+
+    fn local_path(&self, root: &Path, build_id: &str) -> PathBuf {
+        root.join(&build_id[..2]).join(format!("{build_id}.debug"))
+    }
+
+    fn cache_path_for(&self, build_id: &str) -> Option<PathBuf> {
         valid_build_id(build_id).then(|| {
-            self.dir
-                .join(&build_id[..2])
-                .join(format!("{build_id}.debug"))
-        })
+            let root = self.cache_dir.as_deref()?;
+            Some(self.local_path(root, build_id))
+        })?
+    }
+
+    fn remote_missed(&self, build_id: &str) -> bool {
+        let Ok(mut misses) = self.remote_misses.lock() else {
+            return false;
+        };
+        if let Some(when) = misses.get(build_id).copied() {
+            if when.elapsed() < REMOTE_MISS_TTL {
+                return true;
+            }
+            misses.remove(build_id);
+        }
+        false
+    }
+
+    fn record_remote_miss(&self, build_id: &str) {
+        if let Ok(mut misses) = self.remote_misses.lock() {
+            if misses.len() >= CACHE_LIMIT {
+                misses.clear();
+            }
+            misses.insert(build_id.to_string(), Instant::now());
+        }
+    }
+
+    fn remote_url(&self, build_id: &str) -> Option<String> {
+        let base = self.remote_base.as_deref()?;
+        Some(format!("{}/{}/{}.debug", base, &build_id[..2], build_id))
+    }
+
+    fn fetch_remote(&self, build_id: &str) -> Option<PathBuf> {
+        let dest = self.cache_path_for(build_id)?;
+        if self.remote_missed(build_id) {
+            return None;
+        }
+        let url = self.remote_url(build_id)?;
+        let agent = ureq::AgentBuilder::new().timeout(REMOTE_TIMEOUT).build();
+        let response = match agent.get(&url).call() {
+            Ok(response) => response,
+            Err(_) => {
+                self.record_remote_miss(build_id);
+                return None;
+            }
+        };
+        if response.status() != 200 {
+            self.record_remote_miss(build_id);
+            return None;
+        }
+        let shard = dest.parent()?;
+        std::fs::create_dir_all(shard).ok()?;
+        let tmp = shard.join(format!(
+            ".{}.{}.{}.tmp",
+            build_id,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut reader = response.into_reader().take(MAX_SYMBOL_FILE + 1);
+        let mut file = match std::fs::File::create(&tmp) {
+            Ok(file) => file,
+            Err(_) => return None,
+        };
+        let bytes = std::io::copy(&mut reader, &mut file);
+        let flush = file.flush();
+        drop(file);
+        let ok = matches!(bytes, Ok(size) if size <= MAX_SYMBOL_FILE) && flush.is_ok();
+        if !ok {
+            let _ = std::fs::remove_file(&tmp);
+            self.record_remote_miss(build_id);
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if std::fs::rename(&tmp, &dest).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        if let Ok(mut misses) = self.remote_misses.lock() {
+            misses.remove(build_id);
+        }
+        Some(dest)
+    }
+
+    fn candidate_path(&self, build_id: &str) -> Result<PathBuf, Lookup> {
+        let local = self.path_for(build_id).ok_or(Lookup::Unresolved)?;
+        if std::fs::metadata(&local).is_ok() {
+            return Ok(local);
+        }
+        if let Some(cached) = self.cache_path_for(build_id) {
+            if std::fs::metadata(&cached).is_ok() {
+                return Ok(cached);
+            }
+        }
+        if let Some(fetched) = self.fetch_remote(build_id) {
+            return Ok(fetched);
+        }
+        Err(Lookup::MissingSymbols)
     }
 
     pub fn lookup(&self, build_id: &str, offset: u64) -> Lookup {
@@ -94,13 +229,11 @@ impl SymbolStore {
                 return hit.clone();
             }
         }
-        let Some(path) = self.path_for(build_id) else {
-            return Lookup::Unresolved;
+        let path = match self.candidate_path(build_id) {
+            Ok(path) => path,
+            Err(lookup) => return lookup,
         };
         let Ok(meta) = std::fs::metadata(&path) else {
-            // The expected artifact is absent, so release tooling can be told
-            // which build id to publish. Corrupt and oversized files below are
-            // unresolved instead: the artifact exists but cannot be trusted.
             return Lookup::MissingSymbols;
         };
         if !meta.is_file() || meta.len() > MAX_SYMBOL_FILE {

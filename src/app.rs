@@ -81,7 +81,11 @@ impl AppState {
             per_network: Limiter::new(cfg.per_network_per_hour, HOUR),
             global: Limiter::new(cfg.global_per_hour, HOUR),
             in_flight: Arc::new(Semaphore::new(cfg.max_in_flight)),
-            symbols: SymbolStore::new(cfg.symbols_path()),
+            symbols: SymbolStore::with_remote(
+                cfg.symbols_path(),
+                cfg.symbol_cache_path(),
+                cfg.symbol_remote_base.clone(),
+            ),
             embedder: make_embedder(&cfg),
             rules: load_rules(&cfg),
             login: Limiter::new(10, Duration::from_secs(600)),
